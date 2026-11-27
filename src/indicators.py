@@ -317,12 +317,12 @@ def analyze_market_structure(
             if i <= latest_swing_high.index:
                 continue
 
-            if close_array[i] > latest_swing_high.price:
+            if i >= latest_swing_high.index + swing_lookback and close_array[i-1] <= latest_swing_high.price < close_array[i]:
                 bos_detected = True
                 last_bos_index = i
                 last_bos_direction = "bullish"
 
-            elif close_array[i] < latest_swing_low.price:
+            elif i >= latest_swing_low.index + swing_lookback and close_array[i-1] >= latest_swing_low.price > close_array[i]:
                 choch_detected = True
                 last_choch_index = i
                 last_choch_direction = "bearish"
@@ -332,12 +332,12 @@ def analyze_market_structure(
             if i <= latest_swing_low.index:
                 continue
 
-            if close_array[i] < latest_swing_low.price:
+            if i >= latest_swing_low.index + swing_lookback and close_array[i-1] >= latest_swing_low.price > close_array[i]:
                 bos_detected = True
                 last_bos_index = i
                 last_bos_direction = "bearish"
 
-            elif close_array[i] > latest_swing_high.price:
+            elif i >= latest_swing_high.index + swing_lookback and close_array[i-1] <= latest_swing_high.price < close_array[i]:
                 choch_detected = True
                 last_choch_index = i
                 last_choch_direction = "bullish"

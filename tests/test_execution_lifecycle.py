@@ -35,21 +35,22 @@ def rig(tmp_path, monkeypatch):
     connector = mc.MT5Connector()
     connector._initialized = True
     connector._symbol_name = "GOLD"
-    connector._symbol_info = NS(name="GOLD", point=.01, digits=2, tick_value=1., tick_size=.01, filling_mode=2)
+    connector._symbol_info = NS(name="GOLD", point=.01, digits=2, tick_value=1., tick_size=.01, trade_tick_size=.01, trade_stops_level=0, volume_step=.01, volume_min=.01, volume_max=100., filling_mode=2)
     for module in (eg, oe, rm, tm):
         monkeypatch.setattr(module, "mt5_connector", connector)
     orders, positions, deals, history, sent = [], [], [], [], []
     sdk = mc.mt5
     def get_orders(**kw):
         return [o for o in orders if "ticket" not in kw or o.ticket == kw["ticket"]]
-    for name, func in dict(account_info=lambda: account, terminal_info=lambda: NS(),
+    for name, func in dict(account_info=lambda: account, terminal_info=lambda: NS(connected=True, trade_allowed=True, tradeapi_disabled=False),
             symbol_info_tick=lambda _: NS(bid=2001., ask=2001.1, last=2001., volume=1,
                                          time=time.time(), time_msc=time.time()*1000, flags=0),
             symbol_info=lambda _: connector._symbol_info, orders_get=get_orders, positions_get=lambda **kw: positions,
             history_deals_get=lambda *args, **kw: deals, history_orders_get=lambda **kw: history,
+            order_calc_margin=lambda *args: 10.,
             order_calc_profit=lambda side, symbol, volume, entry, stop: (stop-entry)*volume*100*(1 if side==0 else -1),
             order_check=lambda payload: NS(retcode=0), last_error=lambda: (0, "offline")).items():
-        monkeypatch.setattr(sdk, name, func)
+        monkeypatch.setattr(sdk, name, func, raising=(name != "order_calc_margin"))
     def send(payload):
         sent.append(payload.copy())
         return NS(retcode=sdk.TRADE_RETCODE_PLACED if payload["action"] == sdk.TRADE_ACTION_PENDING

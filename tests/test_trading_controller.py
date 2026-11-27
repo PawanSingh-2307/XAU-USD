@@ -463,3 +463,13 @@ def test_emergency_stop_preserves_existing_response_fields(ctrl_harness):
         "closed_count", "failed_count", "error",
     ):
         assert key in result, f"missing back-compat field: {key}"
+
+@pytest.mark.parametrize("positions,orders,flat", [
+    ([], [], True), ([{"magic":0}], [], False), ([], [{"magic":0}], False),
+    (None, [], False), ([], None, False)])
+def test_emergency_distinguishes_owned_from_account_exposure(ctrl_harness, positions, orders, flat):
+    ctrl_harness.mt5.get_all_positions.return_value = positions
+    ctrl_harness.mt5.get_all_orders.return_value = orders
+    result = ctrl_harness.controller.emergency_stop(reason="synthetic drill")
+    assert result["flattened"] is True
+    assert result["account_verified_flat"] is flat

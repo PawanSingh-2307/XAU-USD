@@ -42,6 +42,9 @@ if __name__ == "__main__":
     save = sub.add_parser("backup")
     save.add_argument("source", type=Path)
     save.add_argument("destination", type=Path)
+    restore = sub.add_parser("restore", help="Validate backup and restore into a new destination only")
+    restore.add_argument("source", type=Path)
+    restore.add_argument("destination", type=Path)
     args = parser.parse_args()
     if args.action == "verify":
         verify(args.source)

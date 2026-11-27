@@ -389,6 +389,7 @@ class OrderExecutor:
                 risk_amount=float(position_size.risk_amount),
                 equity=float(position_size.equity),
                 pending_entry=not market_entry,
+                symbol=signal.symbol, direction=signal.direction.value, strategy=signal.strategy.value,
             )
         except Exception as exc:
             logger.exception("N-H01: try_reserve raised.")
@@ -2270,7 +2271,7 @@ class OrderExecutor:
             return float(units.to_integral_value(rounding=rounding)*tick_size)
         entry = on_grid(signal.entry_price, ROUND_FLOOR if direction=="BUY" else ROUND_CEILING)
         sl = on_grid(signal.sl_price, ROUND_CEILING if direction=="BUY" else ROUND_FLOOR)
-        tp = round(float(signal.tp_price), digits)
+        tp = on_grid(signal.tp_price, ROUND_FLOOR if direction=="BUY" else ROUND_CEILING)
 
         # Call the class static method, not the instance — the instance
         # is often patched in tests and would return a MagicMock.

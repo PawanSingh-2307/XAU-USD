@@ -26,7 +26,7 @@ N-H04 isolation:
 - The shared live market_data singleton is never monkeypatched.
 - Strategy analysis runs once per backtest iteration.
 """
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, field
@@ -562,30 +562,9 @@ class BacktestEngine:
 
         raw_volume = risk_amount / pl_per_lot_at_sl
 
-        try:
-            raw_dec = Decimal(str(raw_volume))
-            min_dec = Decimal(str(spec["volume_min"]))
-            max_dec = Decimal(str(spec["volume_max"]))
-            step_dec = Decimal(str(spec["volume_step"]))
-        except Exception:
-            return None
-
-        if raw_dec < min_dec:
-            return None
-
-        if raw_dec > max_dec:
-            return float(max_dec)
-
-        steps = (
-            (raw_dec - min_dec) / step_dec
-        ).to_integral_value(rounding=ROUND_DOWN)
-
-        volume = min_dec + steps * step_dec
-
-        if volume < min_dec or volume > max_dec:
-            return None
-
-        return float(volume)
+        from src.broker_grid import floor_volume
+        volume = floor_volume(raw_volume, spec["volume_min"], spec["volume_max"], spec["volume_step"])
+        return None if volume is None else float(volume)
 
     def _apply_entry_costs(
         self,
@@ -764,7 +743,8 @@ class BacktestEngine:
         self._cost_config = self._load_cost_config(config)
 
         self.assumptions_applied = {
-            "entry_trigger": "sampled bar open bid/ask; intrabar touches skipped",
+            "entry_trigger": "observed bid/ask" if self.ticks is not None else "sampled bar open bid/ask; intrabar touches skipped",
+            "limitations": "No broker queue, partial-fill liquidity, network outages or unsampled intrabar path. Margin and financing depend on supplied historical terms.",
             "management": "partial exits, break-even and trailing sampled at close; next-bar stops",
             "ambiguous_exit": "stop first",
             "spread_model": "half_per_side",
@@ -900,10 +880,10 @@ class BacktestEngine:
                             half = spread * self.pip_value / 2
                             self._update_equity({"close": opening})
                             self._update_drawdown()
-                            day = (current_time-pd.Timedelta(hours=self.risk_config.broker_day_rollover_hour_utc)).date()
+                            day = current_time.astimezone(timezone.utc).date()
                             if day != self._day:
                                 self._day, self._day_fills = day, 0
-                                self._day_equity = self.current_state.equity
+                                self._day_equity = self.current_state.balance
                                 self.current_state.daily_pl = 0.0
                             eligible = any(schedule.is_active_at(name,current_time) for name in config.sessions)
                             fresh = all(self._backtest_provider.is_current(tf, current_time, self.max_age_bars)
@@ -913,7 +893,7 @@ class BacktestEngine:
                                 self._check_signals(df,i,smc_engine,config,book=self.plans,decision_time=current_time)
                             for key, signal in self.plans.triggers(current_time,opening-half,opening+half,
                                                                   smc_engine,eligible):
-                                reason = self._admission(config)
+                                reason = self._admission(config, signal)
                                 before = len(self.current_state.open_positions)
                                 if not reason:
                                     reason = self._execute_signal(signal,current_candle,current_time,config)
@@ -986,7 +966,7 @@ class BacktestEngine:
             mid = (row.bid+row.ask)/2
             yield n==0,row.Index,dict.fromkeys(("open","high","low","close"),mid),(row.ask-row.bid)/self.pip_value
 
-    def _admission(self, cfg):
+    def _admission(self, cfg, signal=None):
         state, caps = self.current_state, self.risk_config
         if self._halted or state.max_drawdown_pct >= min(caps.max_account_drawdown_percent,self.trading_config.max_drawdown_percent):
             self._halted = True
@@ -1007,6 +987,22 @@ class BacktestEngine:
                    for p in state.open_positions)*self._pl_per_lot_per_price()
         if held+equity*cfg.risk_percent/100 > equity*caps.max_total_open_risk_percent/100:
             return "aggregate risk limit"
+        from src.config_loader import config as settings
+        policy = settings.portfolio_policy
+        if policy.get("daily_profit_percent") and equity-self._day_equity >= self._day_equity*policy["daily_profit_percent"]/100:
+            return "daily profit limit"
+        if policy.get("symbol_risk_percent") and held+equity*cfg.risk_percent/100 > equity*policy["symbol_risk_percent"]/100:
+            return "symbol risk limit"
+        if signal is not None:
+            direction_cap = policy.get("direction_risk_percent")
+            if direction_cap is not None:
+                same = sum(max(0,(p.entry_price-p.sl)*(1 if p.direction=="BUY" else -1))*p.volume
+                           for p in state.open_positions if p.direction==signal.direction.value)*self._pl_per_lot_per_price()
+                if same+equity*cfg.risk_percent/100 > equity*direction_cap/100:
+                    return "direction risk limit"
+            cap = policy.get("strategy_per_trade_percent", {}).get(signal.strategy.value)
+            if cap is not None and cfg.risk_percent > cap:
+                return "strategy risk limit"
         losses = min(caps.max_consecutive_losses,self.trading_config.max_consecutive_losses)
         if len(self.trades)>=losses and all(t.net_profit<0 for t in self.trades[-losses:]):
             return "consecutive loss limit"
@@ -1345,8 +1341,17 @@ class BacktestEngine:
             quote = float(current_candle["open"])-side*cost["spread_pips"]*self.pip_value/2
             if min((quote-sig.sl_price)*side,(sig.tp_price-quote)*side) < distance:
                 return "broker distance limit"
-            used = sum(p.volume for p in self.current_state.open_positions)*spec_info.margin_per_lot
-            if used + volume*spec_info.margin_per_lot > equity:
+            per_lot = spec_info.margin_per_lot
+            linear = getattr(spec_info, "linear_margin", None)
+            if linear:
+                # Single-symbol simulation. Value existing and new lots at the same
+                # current mark; retain the reviewed broker minimum under all scenarios.
+                per_lot = max(per_lot, fill_price * spec_info.contract_size
+                              * linear["quote_to_account"] / linear["leverage"])
+            used = sum(p.volume for p in self.current_state.open_positions)*per_lot
+            from src.config_loader import config as settings
+            free_floor = equity * (settings.portfolio_policy.get("min_free_margin_percent") or 0)/100
+            if used + volume*per_lot > equity-free_floor:
                 return "insufficient modeled margin"
 
         pos = BacktestPosition(
@@ -1441,7 +1446,7 @@ class BacktestEngine:
 
     def _update_drawdown(self):
         state = self.current_state
-        state.daily_equity[(state.current_time - timedelta(hours=self.risk_config.broker_day_rollover_hour_utc)).date()] = state.equity
+        state.daily_equity[state.current_time.astimezone(timezone.utc).date()] = state.equity
         if (
             self.current_state.equity
             > self.current_state.max_equity
@@ -1602,7 +1607,7 @@ class BacktestEngine:
         ]
 
         report = BacktestReport(
-            broker_day_rollover_hour_utc=self.risk_config.broker_day_rollover_hour_utc,
+            broker_day_rollover_hour_utc=0,  # Report period, not financing boundary.
             config_id=config.id,
             start_date=config.start_date,
             end_date=config.end_date,
@@ -1675,7 +1680,7 @@ class BacktestEngine:
         config: BacktestConfig,
     ) -> BacktestReport:
         return BacktestReport(
-            broker_day_rollover_hour_utc=self.risk_config.broker_day_rollover_hour_utc,
+            broker_day_rollover_hour_utc=0,  # Report period, not financing boundary.
             config_id=config.id,
             start_date=config.start_date,
             end_date=config.end_date,

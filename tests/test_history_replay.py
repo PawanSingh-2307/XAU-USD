@@ -188,3 +188,44 @@ def test_financing_charged_on_crossed_broker_rollover():
         )
         == 0
     )
+
+
+def test_generated_market_produces_reconfirmed_fill_and_costed_partial_ledger(tmp_path):
+    from tools.replay_fixture import generate
+    path = tmp_path / "raw market input"
+    generate(path)
+    settings = json.loads((path/"swing-retest.json").read_text())
+    csv = path/"swing-retest.csv"
+    data = read_bars(csv,**settings["dataset"])
+    assert data.metadata["synthetic"] and data.metadata["sha256"] == sha256(csv.read_bytes()).hexdigest()
+    out = tmp_path/"completed study"
+    evaluate(data,settings,out)
+    result = json.loads((out/"report.json").read_text())
+    run = next(r for r in result["runs"] if r["label"]=="development")
+    assert [d["state"] for d in run["decisions"]][:3] == ["WAITING","RECONFIRMED","FILLED"]
+    trade, = run["ledger"]
+    assert (trade["strategy"], trade["direction"]) == ("displacement_fvg","BUY")
+    assert pd.Timestamp(trade["entry_time"]) == pd.Timestamp("2024-01-02T10:15Z")
+    assert trade["entry_price"] == pytest.approx(2009.98)
+    assert [leg["reason"] for leg in trade["legs"]] == ["PARTIAL_TP","PARTIAL_TP","END_OF_BACKTEST"]
+    assert sum(leg["volume"] for leg in trade["legs"]) == pytest.approx(trade["volume"])
+    assert trade["costs"]["commission"] > 0
+    assert sum(leg["net"] for leg in trade["legs"]) == pytest.approx(trade["net_profit"])
+    assert run["final_balance"] == pytest.approx(settings["initial_balance"] + trade["net_profit"])
+    rows = pd.read_csv(out/"ledger.csv")
+    exported = rows[rows.label=="development"].iloc[0]
+    assert exported.net_profit == pytest.approx(trade["net_profit"])
+    assert exported.commission == pytest.approx(trade["costs"]["commission"])
+    assert json.loads(exported.legs) == trade["legs"]
+    # A second, independent engine run with the same released code and frozen input
+    # must reproduce the bytes, not just the trade count.
+    repeat = tmp_path/"second study"
+    evaluate(read_bars(csv,**settings["dataset"]),settings,repeat)
+    for artifact in ("report.json","ledger.csv","summary.csv","summary.pdf"):
+        assert (out/artifact).read_bytes() == (repeat/artifact).read_bytes()
+    constrained = dict(settings, account_currency="USD", linear_margin={"leverage":1, "quote_to_account":1})
+    capped = tmp_path/"cash collateral"
+    evaluate(data,constrained,capped)
+    denied = json.loads((capped/"report.json").read_text())["runs"][0]
+    assert not denied["ledger"]
+    assert any("insufficient modeled margin" in str(d) for d in denied["decisions"])

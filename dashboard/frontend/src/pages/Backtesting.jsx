@@ -1,408 +1,101 @@
-import React, { useState, useEffect } from 'react'
+import React, { useEffect, useState } from 'react'
+import createPlot from 'react-plotly.js/factory'
+import Plotly from 'plotly.js/lib/core'
+import scatter from 'plotly.js/lib/scatter'
+import bar from 'plotly.js/lib/bar'
+import histogram from 'plotly.js/lib/histogram'
 import { api } from '../services/api'
-import { formatCurrency, formatNumber, formatPercent, formatDateTime } from '../utils/format'
-import { Play, FlaskConical, Download, FileText, Trash2, ChevronLeft, ChevronRight } from 'lucide-react'
 
-export default function Backtesting() {
-  const [archives,setArchives] = useState([])
-  const [reports, setReports] = useState([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState(null)
-  const [showConfig, setShowConfig] = useState(false)
-  const [runningBacktest, setRunningBacktest] = useState(null)
-  const [selectedReport, setSelectedReport] = useState(null)
-
-  // Config form state
-  const [config, setConfig] = useState({
-    name: `Backtest_${new Date().toISOString().split('T')[0]}`,
-    start_date: '2023-01-01',
-    end_date: '2024-12-31',
-    initial_balance: 10000,
-    risk_percent: 2.0,
-    min_risk_reward: 2.0,
-    timeframes: ['m5', 'm15', 'h1', 'h4'],
-    sessions: ['london', 'new_york'],
-    strategies: ['liquidity_sweep_fvg'],
-    spread_pips: 2.0,
-    slippage_pips: 1.0,
-    commission_per_lot: 7.0,
-    swap_enabled: true
-  })
-
-  const [timeframeOptions] = useState([
-    { value: 'm5', label: 'M5' },
-    { value: 'm15', label: 'M15' },
-    { value: 'h1', label: 'H1' },
-    { value: 'h4', label: 'H4' }
-  ])
-
-  const [sessionOptions] = useState([
-    { value: 'london', label: 'London' },
-    { value: 'new_york', label: 'New York' },
-    { value: 'asian', label: 'Asian' }
-  ])
-
-  const [strategyOptions] = useState([
-    { value: 'liquidity_sweep_fvg', label: 'Liquidity Sweep + FVG' },
-    { value: 'liquidity_sweep_choch', label: 'Liquidity Sweep + CHoCH' },
-    { value: 'bos_order_block', label: 'BOS + Order Block' },
-    { value: 'choch_order_block', label: 'CHoCH + Order Block' },
-    { value: 'displacement_fvg', label: 'Displacement + FVG' },
-    { value: 'liquidity_sweep_ob_fvg', label: 'Liquidity Sweep + OB + FVG' }
-  ])
-
-  useEffect(() => {
-    fetchReports()
-    api.get("/api/replays").then(r => setArchives(r.data.reports)).catch(() => setError("Historical report catalog unavailable"))
-  }, [])
-
-  const fetchReports = async () => {
-    try {
-      const res = await api.get('/api/backtests')
-      setReports(res.data.reports)
-      setError(null)
-    } catch (err) {
-      setError('Failed to load backtest reports')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const handleConfigChange = (field, value) => {
-    setConfig(prev => ({ ...prev, [field]: value }))
-  }
-
-  const handleMultiSelect = (field, value) => {
-    setConfig(prev => {
-      const current = prev[field] || []
-      const updated = current.includes(value)
-        ? current.filter(v => v !== value)
-        : [...current, value]
-      return { ...prev, [field]: updated }
-    })
-  }
-
-  const runBacktest = async () => {
-    if (!config.name || !config.start_date || !config.end_date) {
-      alert('Please fill in all required fields')
-      return
-    }
-
-    try {
-      const res = await api.post('/api/backtests', config)
-      setRunningBacktest(res.data.config_id)
-      setShowConfig(false)
-      // Poll for completion
-
-    } catch (err) {
-      alert('Failed to start backtest: ' + err.message)
-    }
-  }
-
-  useEffect(() => {
-    if (!runningBacktest) return
-    let active = true
-    const timer = setInterval(async () => {
-      try {
-        const { data } = await api.get('/api/backtests')
-        if (!active) return
-        setReports(data.reports)
-        if (data.reports.some(r => r.config_id === runningBacktest)) setRunningBacktest(null)
-      } catch { if (active) setError('Cannot verify backtest completion') }
-    }, 5000)
-    return () => { active = false; clearInterval(timer) }
-  }, [runningBacktest])
-
-  const viewReport = async (report) => {
-    try {
-      const { data } = await api.get('/api/backtests/'+report.id)
-      setSelectedReport({ ...data, id: report.id })
-    } catch { setError('Report details unavailable') }
-  }
-
-  const download = (name, blob) => {
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url; a.download = name; a.click()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
-  }
-  const archive = async (name, file) => {
-    try {
-      const { data } = await api.get('/api/replays/'+encodeURIComponent(name)+'/'+file, { responseType:'blob' })
-      download(name+'-'+file,data)
-    } catch { setError('Report download failed') }
-  }
-
-  if (loading) return <div className="loading">Loading backtests...</div>
-
-  return (
-    <div className="page">
-      <div className="page-header">
-        <h1>Backtesting</h1>
-        <button className="btn btn-primary" onClick={() => setShowConfig(true)}>
-          <Play size={16} /> New Backtest
-        </button>
-      </div>
-
-      {/* Backtest Config Modal */}
-      {showConfig && (
-        <div className="modal-overlay" onClick={() => setShowConfig(false)}>
-          <div className="modal" onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2>New Backtest Configuration</h2>
-              <button className="modal-close" onClick={() => setShowConfig(false)}>×</button>
-            </div>
-            <div className="modal-body">
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
-                <div>
-                  <label className="stat-label">Name</label>
-                  <input className="input" value={config.name} onChange={e => handleConfigChange('name', e.target.value)} />
-                </div>
-                <div>
-                  <label className="stat-label">Initial Balance</label>
-                  <input className="input" type="number" value={config.initial_balance} onChange={e => handleConfigChange('initial_balance', parseFloat(e.target.value))} />
-                </div>
-                <div>
-                  <label className="stat-label">Start Date</label>
-                  <input className="input" type="date" value={config.start_date} onChange={e => handleConfigChange('start_date', e.target.value)} />
-                </div>
-                <div>
-                  <label className="stat-label">End Date</label>
-                  <input className="input" type="date" value={config.end_date} onChange={e => handleConfigChange('end_date', e.target.value)} />
-                </div>
-                <div>
-                  <label className="stat-label">Risk %</label>
-                  <input className="input" type="number" step="0.1" value={config.risk_percent} onChange={e => handleConfigChange('risk_percent', parseFloat(e.target.value))} />
-                </div>
-                <div>
-                  <label className="stat-label">Min R:R</label>
-                  <input className="input" type="number" step="0.1" value={config.min_risk_reward} onChange={e => handleConfigChange('min_risk_reward', parseFloat(e.target.value))} />
-                </div>
-                <div>
-                  <label className="stat-label">Spread (pips)</label>
-                  <input className="input" type="number" step="0.1" value={config.spread_pips} onChange={e => handleConfigChange('spread_pips', parseFloat(e.target.value))} />
-                </div>
-                <div>
-                  <label className="stat-label">Slippage (pips)</label>
-                  <input className="input" type="number" step="0.1" value={config.slippage_pips} onChange={e => handleConfigChange('slippage_pips', parseFloat(e.target.value))} />
-                </div>
-                <div>
-                  <label className="stat-label">Commission ($/lot)</label>
-                  <input className="input" type="number" step="0.1" value={config.commission_per_lot} onChange={e => handleConfigChange('commission_per_lot', parseFloat(e.target.value))} />
-                </div>
-              </div>
-
-              <div style={{ marginTop: '20px' }}>
-                <label className="stat-label">Timeframes</label>
-                <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', marginTop: '8px' }}>
-                  {timeframeOptions.map(tf => (
-                    <label key={tf.value} style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={config.timeframes.includes(tf.value)}
-                        onChange={e => handleMultiSelect('timeframes', tf.value)}
-                      />
-                      <span>{tf.label}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              <div style={{ marginTop: '16px' }}>
-                <label className="stat-label">Sessions</label>
-                <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', marginTop: '8px' }}>
-                  {sessionOptions.map(s => (
-                    <label key={s.value} style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={config.sessions.includes(s.value)}
-                        onChange={e => handleMultiSelect('sessions', s.value)}
-                      />
-                      <span>{s.label}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              <div style={{ marginTop: '16px' }}>
-                <label className="stat-label">Strategies</label>
-                <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', marginTop: '8px' }}>
-                  {strategyOptions.map(s => (
-                    <label key={s.value} style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={config.strategies.includes(s.value)}
-                        onChange={e => handleMultiSelect('strategies', s.value)}
-                      />
-                      <span>{s.label}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              <div style={{ marginTop: '16px' }}>
-                <label className="stat-label" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <input
-                    type="checkbox"
-                    checked={config.swap_enabled}
-                    onChange={e => handleConfigChange('swap_enabled', e.target.checked)}
-                  />
-                  Enable Swaps
-                </label>
-              </div>
-            </div>
-            <div className="modal-footer">
-              <button className="btn btn-secondary" onClick={() => setShowConfig(false)}>Cancel</button>
-              <button className="btn btn-primary" onClick={runBacktest} disabled={runningBacktest}>
-                <Play size={16} /> {runningBacktest ? 'Running...' : 'Run Backtest'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Report Detail Modal */}
-      {selectedReport && (
-        <div className="modal-overlay" onClick={() => setSelectedReport(null)}>
-          <div className="modal modal-large" onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2>{selectedReport.config?.name || 'Backtest Report'}</h2>
-              <button className="modal-close" onClick={() => setSelectedReport(null)}>×</button>
-            </div>
-            <div className="modal-body" style={{ maxHeight: '70vh', overflow: 'auto' }}>
-              {selectedReport.summary && (
-                <div style={{ marginBottom: '20px' }}>
-                  <h3>Summary</h3>
-                  <div className="grid grid-4">
-                    <div className="card"><div className="stat-label">Net Profit</div><div className="stat-value">{formatCurrency(selectedReport.summary.net_profit)}</div></div>
-                    <div className="card"><div className="stat-label">Return</div><div className="stat-value">{formatPercent(selectedReport.summary.net_return_pct)}</div></div>
-                    <div className="card"><div className="stat-label">Trades</div><div className="stat-value">{selectedReport.summary.total_trades}</div></div>
-                    <div className="card"><div className="stat-label">Win Rate</div><div className="stat-value">{formatPercent(selectedReport.summary.win_rate)}</div></div>
-                    <div className="card"><div className="stat-label">Profit Factor</div><div className="stat-value">{typeof selectedReport.summary.profit_factor === 'number' ? selectedReport.summary.profit_factor.toFixed(2) : selectedReport.summary.profit_factor}</div></div>
-                    <div className="card"><div className="stat-label">Max DD</div><div className="stat-value negative">{formatPercent(selectedReport.summary.max_drawdown_pct)}</div></div>
-                    <div className="card"><div className="stat-label">Sharpe</div><div className="stat-value">{selectedReport.summary.sharpe_ratio?.toFixed(2)}</div></div>
-                    <div className="card"><div className="stat-label">Expectancy</div><div className="stat-value">{formatCurrency(selectedReport.summary.expectancy)}</div></div>
-                  </div>
-                </div>
-              )}
-
-              {selectedReport.trades && selectedReport.trades.length > 0 && (
-                <div>
-                  <h3>Trades ({selectedReport.trades.length})</h3>
-                  <div className="table-container">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>Ticket</th>
-                          <th>Dir</th>
-                          <th>Entry</th>
-                          <th>Exit</th>
-                          <th>P/L</th>
-                          <th>R</th>
-                          <th>Strategy</th>
-                          <th>Exit</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {selectedReport.trades.slice(0, 50).map(t => (
-                          <tr key={t.ticket}>
-                            <td className="mono">{t.ticket}</td>
-                            <td><span className={`badge ${t.direction === 'BUY' ? 'badge-green' : 'badge-red'}`}>{t.direction}</span></td>
-                            <td className="mono">{t.entry_price.toFixed(2)}</td>
-                            <td className="mono">{t.exit_price.toFixed(2)}</td>
-                            <td className="mono" style={{ color: t.net_profit >= 0 ? 'var(--accent-green)' : 'var(--accent-red)' }}>
-                              {t.net_profit >= 0 ? '+' : ''}{formatCurrency(t.net_profit)}
-                            </td>
-                            <td className="mono" style={{ color: t.realized_r >= 0 ? 'var(--accent-green)' : 'var(--accent-red)' }}>
-                              {t.realized_r >= 0 ? '+' : ''}{t.realized_r.toFixed(2)}R
-                            </td>
-                            <td><span className="badge badge-blue">{t.strategy}</span></td>
-                            <td><span className={`badge ${t.exit_reason === 'TP' ? 'badge-green' : t.exit_reason === 'SL' ? 'badge-red' : 'badge-gray'}`}>{t.exit_reason}</span></td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                  {selectedReport.trades.length > 50 && <p style={{ color: 'var(--text-secondary)', marginTop: '8px' }}>Showing first 50 of {selectedReport.trades.length} trades</p>}
-                </div>
-              )}
-
-              <div style={{ display: 'flex', gap: '12px', marginTop: '20px', justifyContent: 'flex-end' }}>
-                <button className="btn btn-secondary" onClick={() => download("backtest-"+selectedReport.id+".json", new Blob([JSON.stringify(selectedReport,null,2)],{type:"application/json"}))}>
-                  <Download size={16} /> Export JSON
-                </button>
-
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <section className="card"><h2>Imported history and forward evaluations</h2>
-        <p>Publish a completed file replay under data/historical/reports to download its metrics and ledger.</p>
-        {archives.length===0 && <p>No published replays.</p>}
-        {archives.map(name => <div key={name}>{name} {['report.json','summary.csv','ledger.csv'].map(file =>
-          <button className="btn" key={file} onClick={() => archive(name,file)}>{file}</button>)}</div>)}
-      </section>
-      {/* Reports List */}
-      <div className="card">
-        {reports.length === 0 ? (
-          <div className="empty-state" style={{ padding: '60px 20px' }}>
-            <FlaskConical size={48} style={{ color: 'var(--text-muted)', marginBottom: '16px' }} />
-            <h3>No Backtest Reports</h3>
-            <p>Run your first backtest to see results here.</p>
-          </div>
-        ) : (
-          <>
-            <div className="table-container">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Period</th>
-                    <th>Initial</th>
-                    <th>Final</th>
-                    <th>Net P/L</th>
-                    <th>Return</th>
-                    <th>Trades</th>
-                    <th>Win Rate</th>
-                    <th>Profit Factor</th>
-                    <th>Max DD</th>
-                    <th>Completed</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {reports.map(report => (
-                    <tr key={report.id}>
-                      <td style={{ fontWeight: 600 }}>{report.config?.name || `Report #${report.id}`}</td>
-                      <td className="mono">{report.start_date?.split('T')[0]} → {report.end_date?.split('T')[0]}</td>
-                      <td className="mono">{formatCurrency(report.initial_capital)}</td>
-                      <td className="mono">{formatCurrency(report.final_capital)}</td>
-                      <td className="mono" style={{ color: report.net_profit >= 0 ? 'var(--accent-green)' : 'var(--accent-red)' }}>
-                        {report.net_profit >= 0 ? '+' : ''}{formatCurrency(report.net_profit)}
-                      </td>
-                      <td className="mono" style={{ color: report.net_return_pct >= 0 ? 'var(--accent-green)' : 'var(--accent-red)' }}>
-                        {report.net_return_pct >= 0 ? '+' : ''}{formatPercent(report.net_return_pct)}
-                      </td>
-                      <td className="mono">{report.total_trades}</td>
-                      <td className="mono">{formatPercent(report.win_rate)}</td>
-                      <td className="mono">{typeof report.profit_factor === 'number' ? report.profit_factor.toFixed(2) : report.profit_factor}</td>
-                      <td className="mono negative">{formatPercent(report.max_drawdown_pct)}</td>
-                      <td className="mono">{formatDateTime(report.completed_at)}</td>
-                      <td>
-                        <button className="btn btn-secondary btn-sm" onClick={() => viewReport(report)}>
-                          <FileText size={14} /> View
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-      </div>
-    </div>
-  )
+Plotly.register([scatter, bar, histogram])
+const Plot = createPlot(Plotly)
+const strategies=['liquidity_sweep_fvg','liquidity_sweep_choch','bos_order_block','choch_order_block','displacement_fvg','liquidity_sweep_ob_fvg']
+const fields={start:'Development start (UTC)',validation_start:'Forward start (UTC)',split:'Holdout start (UTC)',end:'End exclusive (UTC)',initial_balance:'Starting balance',risk_percent:'Risk per trade (%)',min_risk_reward:'Minimum reward/risk',spread_pips:'Spread (pips)',slippage_pips:'Slippage (pips)',commission_per_lot:'Commission per lot',cost_stress_multiplier:'Stress multiplier',execution_delay_seconds:'Signal delay (seconds)'}
+const num=v=>typeof v==='number' && Number.isFinite(v) ? v.toLocaleString(undefined,{maximumFractionDigits:3}) : '—'
+const utc=v=>v && Number.isFinite(Date.parse(v)) ? new Date(v).toISOString() : '—'
+const title=s=>s.replaceAll('_',' ')
+const message=e=>typeof e.response?.data?.detail==='string'?e.response.data.detail:e.message
+async function download(url,name){
+  const {data}=await api.get(url,{responseType:'blob'})
+  const a=document.createElement('a');a.href=URL.createObjectURL(data);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+}
+const measures=r=>({'Net return (%)':r.metrics.net_return_pct,'Net profit':r.metrics.net_profit,'Trades':r.ledger.length,'Win rate (%)':r.ledger.length?r.metrics.win_rate:null,'Profit factor (after costs)':r.metrics.profit_factor_after_costs,'Marked drawdown':r.marked_drawdown,'Expectancy':r.ledger.length?r.metrics.expectancy:null,'Average net / trade':r.ledger.length?r.metrics.net_profit/r.ledger.length:null})
+function Charts({run}) {
+  const [kind,choose]=useState('Closed equity')
+  const m=run.metrics,ledger=run.ledger,curve=m.equity_curve||[]
+  const pairs=obj=>({type:'bar',x:Object.keys(obj),y:Object.values(obj)})
+  const groups=key=>ledger.reduce((map,t)=>({...map,[t[key]]:(map[t[key]]||0)+t.net_profit}),{})
+  const charts={'Closed equity':{type:'scatter',mode:'lines',x:curve.map(p=>p.date),y:curve.map(p=>p.equity)},
+    'Closed drawdown (%)':{type:'scatter',mode:'lines',x:curve.map(p=>p.date),y:curve.map(p=>p.drawdown_pct)},
+    'Monthly return (%)':pairs(m.monthly_returns||{}),'Daily return (%)':pairs(m.daily_returns||{}),
+    'Trade P&L distribution':{type:'histogram',x:ledger.map(t=>t.net_profit)},
+    'Win / loss counts':pairs({Win:m.winning_trades,Loss:m.losing_trades,Flat:m.breakeven_trades}),
+    'Strategy net P&L':pairs(groups('strategy')),'Direction net P&L':pairs(groups('direction')),'Regime net P&L':pairs(m.net_by_entry_regime||{}),'Session net P&L':pairs(m.net_by_entry_session||{}),
+    'Holding hours':{type:'histogram',x:ledger.map(t=>(Date.parse(t.exit_time)-Date.parse(t.entry_time))/3600000)}}
+  return <section className="card"><h3>Performance chart</h3><label>Series <select value={kind} onChange={e=>choose(e.target.value)}>{Object.keys(charts).map(k=><option key={k}>{k}</option>)}</select></label>
+    {ledger.length?<Plot data={[charts[kind]]} layout={{title:{text:kind},height:360,autosize:true,margin:{l:60,t:45,r:20,b:65}}} style={{width:'100%'}} useResizeHandler config={{responsive:true,displaylogo:false,modeBarButtonsToRemove:['sendChartToCloud']}}/>:<p>No executions in this sample.</p>}</section>
+}
+const ledgerColumns=[
+  ['Ticket',t=>t.ticket],['Entry UTC',t=>Date.parse(t.entry_time)],['Exit UTC',t=>Date.parse(t.exit_time)],
+  ['Side',t=>t.direction],['Strategy',t=>t.strategy],['Entry',t=>t.entry_price],['Exit',t=>t.exit_price],
+  ['SL',t=>t.sl],['TP',t=>t.tp],['Lots',t=>t.volume],['Gross',t=>t.gross_profit],
+  ['Commission',t=>t.costs?.commission],['Swap',t=>t.costs?.swap],['Slippage',t=>t.costs?.slippage],
+  ['Net',t=>t.net_profit],['Hours',t=>(Date.parse(t.exit_time)-Date.parse(t.entry_time))/3600000],['Reason',t=>t.exit_reason]]
+function compareLedger(a,b,read,ascending){
+  const x=read(a),y=read(b)
+  const missing=v=>v==null || (typeof v==='number'&&!Number.isFinite(v))
+  if(missing(x)||missing(y))return Number(missing(x))-Number(missing(y))
+  const delta=typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y))
+  return ascending?delta:-delta
+}
+function Ledger({run}){
+  const [side,S]=useState(''),[strat,T]=useState(''),[outcome,O]=useState(''),[start,A]=useState(''),[end,B]=useState(''),[page,P]=useState(0),[ticket,inspect]=useState(null)
+  const [order,sort]=useState({index:1,ascending:true})
+  const rows=run.ledger.filter(t=>(!side||side===t.direction)&&(!strat||strat===t.strategy)&&(!outcome||(t.net_profit>0?'Win':t.net_profit<0?'Loss':'Flat')===outcome)&&(!start||utc(t.entry_time).slice(0,10)>=start)&&(!end||utc(t.entry_time).slice(0,10)<=end))
+  rows.sort((a,b)=>compareLedger(a,b,ledgerColumns[order.index][1],order.ascending))
+  const visible=Math.min(page,Math.max(0,Math.ceil(rows.length/30)-1))
+  const selector=(name,items,value,set)=><label>{name} <select value={value} onChange={e=>{set(e.target.value);P(0);inspect(null)}}><option value="">All</option>{items.map(k=><option key={k}>{k}</option>)}</select></label>
+  return <section className="card"><h3>Trade ledger · {rows.length} matching</h3>
+    {selector('Direction',['BUY','SELL'],side,S)} {selector('Strategy',run.strategies,strat,T)} {selector('Outcome',['Win','Loss','Flat'],outcome,O)}
+    <label> From UTC <input type="date" value={start} onChange={e=>A(e.target.value)}/></label><label> Through UTC <input type="date" value={end} onChange={e=>B(e.target.value)}/></label>
+    <div className="table-container"><table><thead><tr>{ledgerColumns.map(([label],index)=><th key={label} aria-sort={order.index===index?(order.ascending?'ascending':'descending'):'none'}><button type="button" className="btn" onClick={()=>{sort({index,ascending:index!==order.index||!order.ascending});P(0)}}>{label}{order.index===index?(order.ascending?' ↑':' ↓'):''}</button></th>)}</tr></thead>
+    <tbody>{rows.slice(visible*30,(visible+1)*30).map(t=><tr key={t.ticket}><td><button className="btn" onClick={()=>inspect(t)}>{t.ticket}</button></td>{[utc(t.entry_time),utc(t.exit_time),t.direction,title(t.strategy),t.entry_price,t.exit_price,t.sl,t.tp,t.volume,t.gross_profit,t.costs?.commission,t.costs?.swap,t.costs?.slippage,t.net_profit,(Date.parse(t.exit_time)-Date.parse(t.entry_time))/3600000,t.exit_reason].map((v,i)=><td key={i}>{typeof v==='string'?v:num(v)}</td>)}</tr>)}</tbody></table></div>
+    <button className="btn" disabled={!visible} onClick={()=>P(visible-1)}>Previous</button> <button className="btn" disabled={(visible+1)*30>=rows.length} onClick={()=>P(visible+1)}>Next</button>
+    {ticket&&<details open><summary>Execution history · {ticket.ticket}</summary><pre style={{overflow:'auto'}}>{JSON.stringify(ticket,null,2)}</pre></details>}</section>
+}
+function Study({name,onPin,onError}){
+  const [doc,D]=useState(null),[index,I]=useState(0)
+  useEffect(()=>{let active=true;D(null);I(0);api.get('/api/replays/'+encodeURIComponent(name)+'/report.json').then(r=>{if(active){if(!r.data?.runs?.length)throw Error('No stored runs in report');D(r.data)}}).catch(e=>active&&onError(message(e)));return()=>{active=false}},[name,onError])
+  if(!doc)return <p>Loading stored study…</p>
+  const r=doc.runs[index]
+  return <><section className="card"><h2>{doc.data.symbol} · {doc.data.source_frame} replay</h2><p>{doc.data.synthetic===true?'Synthetic input':doc.data.synthetic===false?'Imported history':'Origin not recorded'} · {doc.data.closed} completed bars · {doc.data.missing_grid_slots} missing grid slots</p><p>Declared source: {doc.data.broker || 'Not recorded'} · Source clock: {doc.data.timezone || 'Not recorded'} · Cutoff UTC: {utc(doc.data.as_of)}</p>
+    <p>{doc.data.source_frame==='tick'?'Observed tick sequence; recorded quotes do not establish executable volume.':'Bar replay; the order of prices within a candle is unknown.'} Grid gaps can include scheduled closures.</p>
+    <label>Evaluation <select value={index} onChange={e=>I(+e.target.value)}>{doc.runs.map((q,i)=><option key={i} value={i}>{q.label} · {q.strategies.map(title).join(', ')}</option>)}</select></label> <button className="btn" onClick={()=>onPin({name,index,r})}>Pin to comparison</button>
+    <div className="grid grid-4">{Object.entries(measures(r)).map(([k,v])=><div key={k}><p>{k}</p><b>{num(v)}</b></div>)}</div>
+    <details><summary>Reproduction inputs and cost model</summary><pre style={{overflow:'auto'}}>{JSON.stringify({dataset:doc.data,run_id:doc.run_id,release:doc.release_sha256,parameters:doc.parameters,assumptions:r.assumptions},null,2)}</pre></details>
+    {['report.json','summary.csv','ledger.csv',...(doc.summary_pdf?['summary.pdf']:[])].map(f=><button key={f} className="btn" onClick={()=>download('/api/replays/'+encodeURIComponent(name)+'/'+f,f).catch(e=>onError(message(e)))}>{f}</button>)} <button className="btn" onClick={()=>window.print()}>Print / save PDF</button>
+  </section><Charts run={r}/><Ledger key={name+index} run={r}/></>
+}
+export default function Backtesting(){
+  const [sets,S]=useState([]),[catalog,C]=useState([]),[legacy,L]=useState([]),[saved,Q]=useState(null),[id,D]=useState(''),[form,F]=useState({}),[selected,T]=useState(strategies),[job,J]=useState(null),[study,V]=useState(''),[pins,P]=useState([]),[error,E]=useState(''),[busy,W]=useState(false)
+  const pick=(key,items)=>{const dataset=items.find(d=>d.id===key);D(key);F({...dataset?.defaults,max_positions:dataset?.max_positions??null,risk_sensitivity:!!dataset?.risk_sensitivity})}
+  useEffect(()=>{let live=true,timer,seen
+    api.get('/api/history/datasets').then(({data})=>{if(live){S(data.datasets);if(data.datasets.length)pick(data.datasets[0].id,data.datasets)}}).catch(e=>live&&E(message(e)))
+    api.get('/api/backtests').then(r=>live&&L(r.data.reports)).catch(e=>live&&E(message(e)))
+    async function poll(){try{const {data}=await api.get('/api/history/job');if(!live)return;J(data);const key=data.state+data.id;if(seen!==key){const list=await api.get('/api/replays');if(live){C(list.data.reports);if(data.state==='completed')V(data.id);seen=key}}}catch(e){if(live)E(message(e))}finally{if(live)timer=setTimeout(poll,2500)}}poll();return()=>{live=false;clearTimeout(timer)}
+  },[])
+  const active=job?.state==='running'||job?.state==='cancelling'
+  async function submit(e){e.preventDefault();W(true);E('');try{const {data}=await api.post('/api/history/job',{dataset:id,strategies:selected,...form});J(data)}catch(e){E(message(e))}finally{W(false)}}
+  return <main className="page"><h1>Historical testing</h1><p>Replay imported prices against the shared strategy engine. Simulated results do not establish future profitability.</p>
+    {error&&<div role="alert" className="card">{error} <button onClick={()=>E('')}>Dismiss</button></div>}
+    <section className="card"><h2>Create a replay</h2>{!sets.length?<p>No reviewed datasets installed. Add a matching CSV and JSON profile to <code>data/historical/datasets</code> and reload.</p>:<form onSubmit={submit}><label>Dataset / symbol / original timeframe <select value={id} onChange={e=>pick(e.target.value,sets)}>{sets.map(d=><option key={d.id} value={d.id}>{d.id} · {d.symbol} · {d.frame} · {d.synthetic?'synthetic':'imported'}</option>)}</select></label><div className="grid grid-4">{Object.entries(fields).map(([k,label],i)=><label key={k}>{label}<input className="input" required type={i<4?'text':'number'} step="any" value={form[k]??''} onChange={e=>F({...form,[k]:i<4||e.target.value===''?e.target.value:+e.target.value})}/></label>)}</div>
+    <label>Simulation position cap <input className="input" type="number" min="1" step="1" placeholder="Use configured limit" value={form.max_positions??''} onChange={e=>F({...form,max_positions:e.target.value===''?null:Number(e.target.value)})}/></label>
+    <label><input type="checkbox" checked={!!form.risk_sensitivity} onChange={e=>F({...form,risk_sensitivity:e.target.checked})}/> Compare half-risk sizing in the development window</label>
+    <fieldset><legend>Strategies</legend>{strategies.map(s=><label key={s}><input type="checkbox" checked={selected.includes(s)} onChange={()=>T(selected.includes(s)?selected.filter(q=>q!==s):[...selected,s])}/>{title(s)} </label>)}</fieldset>
+    <button className="btn btn-primary" disabled={!job||active||busy||!selected.length}>Start replay</button></form>}
+    {job?.state!=='idle'&&job&&<p aria-live="polite">{job.dataset} · {job.state} {job.progress?.total?job.progress.completed+'/'+job.progress.total+' periods and strategy sets':''} {job.reason} {active&&<button className="btn" onClick={()=>api.delete('/api/history/job/'+job.id).then(r=>J(r.data)).catch(e=>E(message(e)))}>Cancel replay</button>}</p>}</section>
+    <section className="card"><h2>Stored studies</h2><select aria-label="Select stored study" value={study} onChange={e=>V(e.target.value)}><option value="">Select a study</option>{catalog.map(n=><option key={n}>{n}</option>)}</select>{!catalog.length&&<p>No completed studies.</p>}</section>
+    {study&&<Study key={study} name={study} onError={E} onPin={p=>P(ps=>[...ps.filter(x=>x.name!==p.name||x.index!==p.index),p].slice(-4))}/>}
+    {!!pins.length&&<section className="card"><h2>Compare evaluations</h2><div className="table-container"><table><thead><tr><th>Metric</th>{pins.map(p=><th key={p.name+p.index}>{p.name} · {p.r.label} · {p.r.strategies.join(', ')}</th>)}</tr></thead><tbody>{Object.keys(measures(pins[0].r)).map(k=><tr key={k}><th>{k}</th>{pins.map(p=><td key={p.name+p.index}>{num(measures(p.r)[k])}</td>)}</tr>)}<tr><th>Execution assumptions</th>{pins.map(p=><td key={p.name+p.index}><details><summary>Show</summary><pre>{JSON.stringify(p.r.assumptions,null,2)}</pre></details></td>)}</tr></tbody></table></div><button className="btn" onClick={()=>P([])}>Clear comparison</button></section>}
+    {!!legacy.length&&<section className="card"><h2>Earlier database reports</h2>{legacy.map(r=><button className="btn" key={r.id} onClick={()=>api.get('/api/backtests/'+r.id).then(v=>Q(v.data)).catch(e=>E(message(e)))}>Report {r.id}</button>)}{saved&&<pre style={{overflow:'auto'}}>{JSON.stringify(saved,null,2)}</pre>}</section>}
+  </main>
 }

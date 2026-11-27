@@ -11,6 +11,9 @@ permissive default. This is deliberate — the dashboard cannot be
 operated until the operator sets a token.
 """
 
+from collections import deque
+from threading import Lock
+import time
 import hmac
 from typing import Optional, Tuple
 
@@ -82,6 +85,27 @@ def check_websocket_allowed(
     return True, 1000, "OK"
 
 
+class ControlBudget:
+    """Bound authenticated entry/config/replay writes. Emergency controls remain available."""
+    def __init__(self, maximum=12, seconds=60):
+        self.maximum, self.seconds = maximum, seconds
+        self.recent, self.lock = deque(), Lock()
+
+    def allow(self, now):
+        with self.lock:
+            while self.recent and self.recent[0] <= now - self.seconds:
+                self.recent.popleft()
+            if len(self.recent) >= self.maximum:
+                return False
+            self.recent.append(now)
+            return True
+
+
+_budget = ControlBudget()
+_LIMITED = {"/api/trade", "/api/risk/config", "/api/control/resume", "/api/control/clear_emergency",
+            "/api/backtests", "/api/history/job"}
+
+
 async def require_auth(request: Request) -> bool:
     """FastAPI dependency; enforces localhost + token."""
     client_host = request.client.host if request.client else None
@@ -98,4 +122,6 @@ async def require_auth(request: Request) -> bool:
                 client_host, reason,
             )
         raise HTTPException(status_code=status, detail=reason)
+    if request.method == "POST" and request.url.path in _LIMITED and not _budget.allow(time.monotonic()):
+        raise HTTPException(429, "Operator write limit reached", headers={"Retry-After": "60"})
     return True

@@ -162,7 +162,7 @@ class TelegramConfig:
 class MarketDataConfig:
     max_tick_age_seconds: float
     max_candle_age_bars: int
-    tick_utc_offset_seconds: int
+    timestamp_zones: dict
 
 
 @dataclass
@@ -360,11 +360,12 @@ class Config:
             raise ValueError("The YAML configuration root must be a mapping.")
 
         self._raw_config = _resolve_tree(parsed)
-        _ = self.data  # Validate freshness policy before starting any service.
+
 
         # Account credentials are loaded independently. They are never
         # copied from one account section into the other.
         self._load_account_credentials()
+        _ = self.data  # Server-bound clock policies require the resolved account profile.
 
         mode = self.trading.mode
 
@@ -561,6 +562,7 @@ class Config:
                     value = float("nan")
                 if isinstance(raw, bool) or not math.isfinite(value) or value <= 0:
                     raise ValueError(f"Configure a positive finite {section}.{key} before trading")
+        _ = self.portfolio_policy
         caps = self.risk
         trading = self.trading
         if trading.risk_percent > caps.max_risk_percent:
@@ -663,9 +665,16 @@ class Config:
             raise ValueError("max_tick_age_seconds must be finite and positive")
         if type(bars) is not int or bars < 1:
             raise ValueError("max_candle_age_bars must be a positive integer")
-        if type(offset) is not int or abs(offset) > 14 * 3600:
-            raise ValueError("tick_utc_offset_seconds must be an integer within 14 hours of UTC")
-        return MarketDataConfig(age, bars, offset)
+        from zoneinfo import ZoneInfo
+        from src.mt5_time import SOURCES
+        zones = c.get("timestamp_zones", {})
+        if offset != 0 or age > 60 or not isinstance(zones, dict) or zones.keys() - SOURCES:
+            raise ValueError("Use validated timestamp_zones and a quote limit of at most 60 seconds")
+        if zones and (not c.get("timestamp_profile_server") or c["timestamp_profile_server"] != self.get_account_info_for_mode(self.trading.mode)["server"]):
+            raise ValueError("Timestamp profile requires the matching independently validated server")
+        for zone in zones.values():
+            ZoneInfo(zone)
+        return MarketDataConfig(age, bars, zones)
 
     @property
     def trading(self) -> TradingConfig:
@@ -771,6 +780,29 @@ class Config:
                 c.get("equal_high_low_tolerance"), 2.0
             ),
         )
+
+    @property
+    def portfolio_policy(self):
+        """Optional additional limits; never override or relax existing mandatory caps."""
+        profiles = self._raw_config.get("portfolio_limits", {})
+        if not isinstance(profiles, dict) or profiles.keys() - {"DEMO", "LIVE"}:
+            raise ValueError("portfolio_limits must map DEMO and LIVE profiles")
+        allowed = {"daily_profit_percent", "symbol_risk_percent", "direction_risk_percent",
+                   "min_free_margin_percent", "strategy_per_trade_percent"}
+        for profile in profiles.values():
+            if not isinstance(profile, dict) or profile.keys() - allowed:
+                raise ValueError("Unknown portfolio limit")
+            for key, limit in profile.items():
+                if key == "strategy_per_trade_percent":
+                    if not isinstance(limit, dict) or limit.keys() - {"manual", "liquidity_sweep_fvg", "liquidity_sweep_choch",
+                            "bos_order_block", "choch_order_block", "displacement_fvg", "liquidity_sweep_ob_fvg"}:
+                        raise ValueError("Unknown strategy in portfolio limits")
+                    values = list(limit.values())
+                else:
+                    values = [] if limit is None else [limit]
+                if any(type(v) not in (int,float) or not 0 < v <= 100 for v in values):
+                    raise ValueError(f"Invalid portfolio limit: {key}")
+        return profiles.get("LIVE" if self.is_live else "DEMO", {})
 
     @property
     def risk(self) -> RiskConfig:

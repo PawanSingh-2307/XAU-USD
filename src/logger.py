@@ -7,6 +7,7 @@ import os
 from datetime import datetime, timezone
 import logging
 import logging.config
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -15,6 +16,8 @@ import yaml
 
 class RedactingFormatter(logging.Formatter):
     """Redact configured credentials after formatting, including exception text."""
+    converter = time.gmtime
+
     @staticmethod
     def scrub(value):
         for name in ("DEMO_MT5_PASSWORD", "LIVE_MT5_PASSWORD", "TELEGRAM_BOT_TOKEN",

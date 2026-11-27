@@ -57,7 +57,8 @@ timeframes:
 # See MarketDataEngine.is_market_data_reliable() and
 # MT5Connector.is_tick_fresh().
 data:
-  tick_utc_offset_seconds: 0  # UTC epoch; override only after independent terminal verification
+  timestamp_profile_server: null
+  timestamp_zones: {}  # Default UTC. Set per-source IANA zones only after independent validation.
   max_tick_age_seconds: 60
   max_candle_age_bars: 2
 
@@ -123,8 +124,24 @@ liquidity:
   # level is classified as a "breakout" and NOT reported as a sweep.
   sweep_reclaim_buffer_pips: 0.0
 
+# Optional additional brakes. null means no added cap; mandatory risk limits below always apply.
+# Percentages are relative to equity except daily_profit_percent (UTC opening balance).
+portfolio_limits:
+  DEMO:
+    daily_profit_percent: null
+    symbol_risk_percent: null
+    direction_risk_percent: null
+    min_free_margin_percent: null
+    strategy_per_trade_percent: {}
+  LIVE:
+    daily_profit_percent: null
+    symbol_risk_percent: null
+    direction_risk_percent: null
+    min_free_margin_percent: null
+    strategy_per_trade_percent: {}
+
 risk:
-  broker_day_rollover_hour_utc: 0
+  broker_day_rollover_hour_utc: 0  # Financing only; risk and performance days always start at 00:00 UTC.
   default_risk_percent: ${RISK_PERCENT}
   min_risk_reward: ${MIN_RISK_REWARD}
   demo_default_risk_percent: 1.0

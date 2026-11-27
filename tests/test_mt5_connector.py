@@ -4,6 +4,7 @@ All external dependencies (MT5, config, market_data, DB) are mocked.
 """
 
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import Mock, patch
@@ -258,6 +259,9 @@ class TestMT5Connector(unittest.TestCase):
         claim_patch = patch("src.database_manager.db_manager.claim_opening", return_value=True)
         claim_patch.start()
         self.addCleanup(claim_patch.stop)
+        switch = patch("src.risk_manager.risk_manager.get_kill_switch_state_strict", return_value=False)
+        switch.start()
+        self.addCleanup(switch.stop)
         self.connector._assert_reconciliation_clear = lambda **kw: None
         self.connector._symbol_info = _make_symbol_mock()
         self.connector.get_fresh_tick = lambda: {"bid": 2000., "ask": 2000.5}
@@ -290,7 +294,8 @@ class TestMT5Connector(unittest.TestCase):
             is_demo=True,
         )
 
-        mock_mt5.terminal_info.return_value = Mock()
+        mock_mt5.terminal_info.return_value = Mock(connected=True, trade_allowed=True, tradeapi_disabled=False)
+        mock_mt5.order_calc_margin.return_value = 20.0
         mock_mt5.order_calc_profit.return_value = -10.5
         mock_mt5.order_check.return_value = Mock(retcode=0)
         mock_mt5.account_info.return_value = _make_account_mock(
@@ -683,6 +688,7 @@ class TestH01ConnectorAccountWide(unittest.TestCase):
             sl=1.09, tp=1.2, swap=0.0, profit=10.0,
             commission=0.0, comment="manual",
             time=1_700_000_000, time_update=1_700_000_000,
+            time_msc=1_700_000_000_001, time_update_msc=1_700_000_000_002,
         )
         other_ea = Mock(
             ticket=2, magic=999999, symbol="GBPUSD",
@@ -691,6 +697,7 @@ class TestH01ConnectorAccountWide(unittest.TestCase):
             sl=1.31, tp=1.28, swap=0.0, profit=-5.0,
             commission=0.0, comment="other-ea",
             time=1_700_000_000, time_update=1_700_000_000,
+            time_msc=1_700_000_000_001, time_update_msc=1_700_000_000_002,
         )
         mock_mt5.positions_get.return_value = (manual, other_ea)
 
@@ -715,7 +722,7 @@ class TestH01ConnectorAccountWide(unittest.TestCase):
             type=mock_mt5.ORDER_TYPE_BUY_LIMIT,
             volume_initial=0.1, price_open=1990.0,
             sl=1980.0, tp=2010.0, comment="manual",
-            time_setup=1_700_000_000, time_expiration=0,
+            time_setup=1_700_000_000, time_setup_msc=1_700_000_000_010, time_expiration=0,
         )
         mock_mt5.orders_get.return_value = (manual,)
 
@@ -934,7 +941,7 @@ class TestH02DailyBaseline(unittest.TestCase):
 
     @staticmethod
     def _deal(profit=0.0, swap=0.0, commission=0.0):
-        return Mock(profit=profit, swap=swap, commission=commission)
+        return SimpleNamespace(time=datetime(2025,11,25,12,tzinfo=timezone.utc).timestamp(), profit=profit, swap=swap, commission=commission)
 
     def test_broker_day_start_default_is_utc_midnight(self):
         start = self.rm._get_broker_day_start_utc()
@@ -1066,7 +1073,7 @@ class TestH02DailyBaseline(unittest.TestCase):
             balance=9_500.0
         )
         mock_mt5.history_deals_get.return_value = (
-            self._deal(profit=-500.0),
+            SimpleNamespace(time=day1.timestamp()+86400, profit=-500., swap=0., commission=0.),
         )
         day2 = datetime(2025, 11, 26, tzinfo=timezone.utc)
         result = self.rm._get_or_establish_daily_baseline(day2)
@@ -1076,7 +1083,7 @@ class TestH02DailyBaseline(unittest.TestCase):
         cfg = Mock(daily_loss_limit_percent=5.0)
         with (
             patch.object(
-                self.rm, "_get_broker_day_start_utc",
+                self.rm, "_get_risk_day_start_utc",
                 return_value=datetime(2025, 11, 25, tzinfo=timezone.utc),
             ),
             patch.object(
@@ -1092,7 +1099,7 @@ class TestH02DailyBaseline(unittest.TestCase):
         cfg = Mock(daily_loss_limit_percent=5.0)
         with (
             patch.object(
-                self.rm, "_get_broker_day_start_utc",
+                self.rm, "_get_risk_day_start_utc",
                 return_value=datetime(2025, 11, 25, tzinfo=timezone.utc),
             ),
             patch.object(
@@ -1107,7 +1114,7 @@ class TestH02DailyBaseline(unittest.TestCase):
         cfg = Mock(daily_loss_limit_percent=0)
         with (
             patch.object(
-                self.rm, "_get_broker_day_start_utc",
+                self.rm, "_get_risk_day_start_utc",
                 return_value=datetime(2025, 11, 25, tzinfo=timezone.utc),
             ),
             patch.object(
@@ -1373,6 +1380,10 @@ class TestH03Reconfirmation(unittest.TestCase):
                 "bos": {"timeframe": "h1", "direction": "bullish"},
             },
         )
+        event = dict(kind="bos", timeframe="h1", direction="bullish", level=1998.0,
+                     pivot="2024-01-01T08:00:00+00:00", confirmation="2024-01-01T12:00:00+00:00")
+        mock_ms.event_identity.return_value = event
+        plan.setup_state["structure_event"] = event
         ok, reason = self.engine.reconfirm_plan(plan)
         self.assertTrue(ok, reason)
 

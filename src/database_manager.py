@@ -44,6 +44,15 @@ class HistoricalCandle(Base):
     )
 
 
+class HealthEvent(Base):
+    __tablename__ = "health_events"
+    id = Column(Integer, primary_key=True)
+    timestamp = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    environment = Column(String(20), nullable=False, index=True)
+    paused = Column(Boolean, nullable=False)
+    reason = Column(String(256), nullable=False)
+
+
 class AccountSnapshot(Base):
     __tablename__ = "account_snapshots"
 
@@ -468,8 +477,17 @@ class DatabaseManager:
     def create_tables(self):
         """Create missing tables and apply safe additive migrations."""
 
+        sqlite = self.engine.dialect.name == "sqlite"
+        if sqlite:
+            with self.engine.connect() as connection:
+                version = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
+                if version not in (0, 1):
+                    raise RuntimeError("Unsupported journal schema version; preserve database and use matching release")
         Base.metadata.create_all(bind=self.engine)
         self._migrate_schema()
+        if sqlite and version == 0:
+            with self.engine.begin() as connection:
+                connection.exec_driver_sql("PRAGMA user_version=1")
 
         logger.info("Database tables created and schema verified")
 
@@ -1076,7 +1094,7 @@ class DatabaseManager:
         Returns (True, None) on success, (False, reason) on reject or
         transaction failure.
         """
-        from datetime import datetime as _dt
+        from datetime import datetime as _dt, timedelta
         import math
 
         conn = self.engine.raw_connection()
@@ -1106,14 +1124,15 @@ class DatabaseManager:
                         return False, "Maximum pending order capacity reserved or occupied."
                     if daily_quota is not None:
                         day_start, limit = daily_quota
-                        boundary = day_start().astimezone(timezone.utc).replace(tzinfo=None).isoformat(sep=" ")
+                        start = day_start().astimezone(timezone.utc).replace(tzinfo=None)
+                        boundary, end = (t.isoformat(sep=" ") for t in (start, start + timedelta(days=1)))
                         cur.execute("""
                             SELECT COUNT(*) FROM (
-                                SELECT ticket FROM closed_trades WHERE environment=? AND time_close>=?
+                                SELECT ticket FROM closed_trades WHERE environment=? AND time_close>=? AND time_close<?
                                 UNION
-                                SELECT ticket FROM executed_orders WHERE environment=? AND time_close IS NULL AND time_open>=?
+                                SELECT ticket FROM executed_orders WHERE environment=? AND time_close IS NULL AND time_open>=? AND time_open<?
                             )
-                        """, (environment, boundary, environment, boundary))
+                        """, (environment, boundary, end, environment, boundary, end))
                         if cur.fetchone()[0] + possible_fills >= limit:
                             cur.execute("ROLLBACK")
                             return False, "Daily trade capacity reserved or consumed."
@@ -1142,6 +1161,13 @@ class DatabaseManager:
                         or min(risk_amount, equity, cap) <= 0):
                     cur.execute("ROLLBACK")
                     return False, "Invalid or unavailable risk accounting values."
+                # Held reservations may not yet have a broker ticket. Charge all of
+                # them to each applicable bucket until they reconcile.
+                for occupied, group_cap in snapshot[4] if len(snapshot) > 4 else ():
+                    if (not math.isfinite(occupied) or occupied < 0 or not math.isfinite(group_cap)
+                            or occupied + active_reserved + risk_amount > group_cap):
+                        cur.execute("ROLLBACK")
+                        return False, "Symbol or direction risk budget exhausted"
                 if total > float(cap) + 1e-9:
                     cur.execute("COMMIT")
                     return False, (

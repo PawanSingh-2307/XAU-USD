@@ -2,7 +2,7 @@
 """Signal validation and safety filtering."""
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional
 
 from src.smc_strategy import TradeSignal, SignalDirection
@@ -406,20 +406,22 @@ class SignalValidator:
         from src.database_manager import ClosedTrade, ExecutedOrder
 
         try:
-            today_start = risk_manager._get_broker_day_start_utc()
+            today_start = risk_manager._get_risk_day_start_utc()
             if today_start is None:
                 return False
 
             with db_manager.get_session() as session:
                 closed_count = session.query(ClosedTrade).filter(
                     ClosedTrade.environment == self.ENVIRONMENT,
-                    ClosedTrade.time_close >= today_start
+                    ClosedTrade.time_close >= today_start,
+                    ClosedTrade.time_close < today_start + timedelta(days=1)
                 ).count()
 
                 open_count = session.query(ExecutedOrder).filter(
                     ExecutedOrder.environment == self.ENVIRONMENT,
                     ExecutedOrder.time_close.is_(None),
-                    ExecutedOrder.time_open >= today_start
+                    ExecutedOrder.time_open >= today_start,
+                    ExecutedOrder.time_open < today_start + timedelta(days=1)
                 ).count()
 
             total_trades = closed_count + open_count
@@ -438,14 +440,15 @@ class SignalValidator:
             if account is None or float(account.equity) <= 0:
                 return False
 
-            today_start = risk_manager._get_broker_day_start_utc()
+            today_start = risk_manager._get_risk_day_start_utc()
             if today_start is None:
                 return False
 
             with db_manager.get_session() as session:
                 trades = session.query(ClosedTrade).filter(
                     ClosedTrade.environment == self.ENVIRONMENT,
-                    ClosedTrade.time_close >= today_start
+                    ClosedTrade.time_close >= today_start,
+                    ClosedTrade.time_close < today_start + timedelta(days=1)
                 ).all()
 
             daily_pl = sum(

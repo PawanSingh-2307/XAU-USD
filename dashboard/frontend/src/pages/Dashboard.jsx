@@ -4,11 +4,13 @@ import { api } from '../services/api'
 import { StatCard, MarketPanel, StructurePanel, LiquidityPanel, OrderBlockPanel, FVGPanel, PremiumDiscountPanel, ControlPanel } from '../components/DashboardComponents'
 import { formatCurrency, formatNumber } from '../utils/format'
 
-export default function Dashboard() {
+export default function Dashboard({status}) {
   const [account, setAccount] = useState(null)
   const [market, setMarket] = useState(null)
   const [performance, setPerformance] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [activity, setActivity] = useState(null)
+  const [risk, setRisk] = useState(null)
   const [error, setError] = useState(null)
 
   // Live updates from WebSocket
@@ -19,15 +21,11 @@ export default function Dashboard() {
     const fetchData = async () => {
       try {
         setLoading(true)
-        const [accRes, mktRes, perfRes] = await Promise.all([
-          api.get('/api/account'),
-          api.get('/api/market'),
-          api.get('/api/performance')
-        ])
-        setAccount(accRes.data)
-        setMarket(mktRes.data)
-        setPerformance(perfRes.data)
-        setError(null)
+        const paths = ['account','market','performance','monitor/activity','risk']
+        const results = await Promise.allSettled(paths.map(p => api.get('/api/'+p)))
+        const setters = [setAccount,setMarket,setPerformance,setActivity,setRisk]
+        results.forEach((r,i) => setters[i](r.status === 'fulfilled' ? r.value.data : null))
+        setError(paths.filter((p,i)=>results[i].status==='rejected').join(', '))
       } catch (err) {
         setError('Failed to load dashboard data')
         // Axios errors may include the Authorization header.
@@ -50,12 +48,25 @@ export default function Dashboard() {
     return <div className="loading">Loading dashboard...</div>
   }
 
-  if (error) {
-    return <div className="error">{error}</div>
-  }
-
+  const health = status?.quote_health
+  const shown = v => v == null ? 'Unavailable' : typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v)
   return (
     <div className="dashboard">
+      {error && <p role="status">Unavailable: {error}</p>}
+      <section className="card"><h2>Entry diagnostics</h2>
+        <p>{status ? (status.trading_paused ? 'Entries paused' : 'Every order requires a fresh gate check') : 'Entry state unavailable'}</p>
+        <p>Sample UTC: {shown(health?.checked_at_utc)} · Quote: {shown(health?.state)} · Age: {shown(health?.age_seconds)} s</p>
+        <p>{health?.reasons?.join(' · ')}</p>
+        <p>Account permits trading: {shown(health?.account_trade_allowed)} · Terminal Algo Trading: {shown(health?.terminal_algo_trading)} · Kill switch: {shown(status?.kill_switch_active)}</p>
+        <p>Last gate observation: {status?.last_gate ? status.last_gate.at + ' · ' + status.last_gate.reason : 'No recorded check'}</p>
+        <p>Telegram command polling: {shown(status?.telegram_polling?.state)} · Last successful poll (UTC): {shown(status?.telegram_polling?.last_success_utc)}</p>
+        <p>Configured strategies: {status?.active_strategies?.join(', ') || 'Unavailable'}</p>
+        <details><summary>Quote fields, candle checks and risk checks</summary><pre style={{overflow:'auto'}}>{JSON.stringify({health,risk,lastGate:status?.last_gate},null,2)}</pre></details>
+      </section>
+      <section className="card"><h3>Pending orders and recent plans</h3>
+        <p>{activity?.pending ? activity.pending.length+' owned pending orders' : 'Broker orders unavailable'}</p>
+        <details><summary>Inspect orders and signal history</summary><pre style={{overflow:'auto'}}>{activity ? JSON.stringify(activity,null,2) : 'Unavailable'}</pre></details>
+      </section>
       {/* Top Stats Row */}
       <div className="grid grid-5">
         <StatCard

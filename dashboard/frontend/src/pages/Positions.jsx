@@ -31,12 +31,13 @@ export default function Positions() {
   }, [])
 
   // Merge live data
-  const displayPositions = liveData.positions.length > 0 ? liveData.positions : positions
+  const displayPositions = liveData.positions === null ? [] : positions
 
   const handleClose = async (ticket) => {
     setClosingTicket(ticket)
     try {
-      await api.post(`/api/control/close_position/${ticket}`)
+      const {data} = await api.post(`/api/control/close_position/${ticket}`)
+      if (!data.success) throw Error(data.error || "Closure unconfirmed")
     } catch (err) {
       alert('Failed to close position: ' + err.message)
     } finally {
@@ -47,13 +48,15 @@ export default function Positions() {
   const handleCloseAll = async () => {
     if (!window.confirm('Close ALL open positions?')) return
     try {
-      await api.post('/api/control/close_all')
+      const {data} = await api.post('/api/control/close_all')
+      if (!data.ok) throw Error(data.error || 'Some closures remain unconfirmed')
     } catch (err) {
       alert('Failed to close all positions: ' + err.message)
     }
   }
 
   if (loading) return <div className="loading">Loading positions...</div>
+  if (liveData.positions === null) return <p>Broker position snapshot unavailable.</p>
   if (error) return <div className="error">{error}</div>
 
   return (

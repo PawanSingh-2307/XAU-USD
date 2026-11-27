@@ -51,7 +51,7 @@ def _pass_through_fixtures(
         def get_account_info(self): return fake_account
 
     class FakeRisk:
-        _get_broker_day_start_utc = staticmethod(gate_mod.risk_manager._get_broker_day_start_utc)
+        _get_risk_day_start_utc = staticmethod(gate_mod.risk_manager._get_risk_day_start_utc)
         def is_kill_switch_active(self): return False
         def check_risk_limits(self): return {"ok": True, "checks": {}}
 

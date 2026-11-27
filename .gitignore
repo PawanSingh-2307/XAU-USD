@@ -41,7 +41,6 @@ Thumbs.db
 
 # Dashboard
 dashboard/frontend/node_modules/
-dashboard/frontend/dist/
 dashboard/frontend/.vite/
 
 # Data
@@ -69,3 +68,9 @@ test_output/
 /private/
 database/*.db-*
 data/historical/reports/*/
+data/historical/datasets/
+data/historical/jobs/
+*.sqlite3
+*.sqlite
+*.db
+broker-mutations.jsonl*

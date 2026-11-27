@@ -566,6 +566,15 @@ class SMCEngine:
 
         risk_percent = float(config.risk.default_risk_percent)
 
+        evidence = dict(setup_state or {})
+        kind = self._structure_kind(strategy.value)
+        if kind:
+            event = market_structure.event_identity(self.frames["structure" if kind == "bos" else "setup"],
+                                                     kind, "bullish" if direction == SignalDirection.BUY else "bearish")
+            if not event:
+                return None
+            evidence["structure_event"] = event
+
         return TradeSignal(
             timestamp=datetime.now(timezone.utc),
             symbol=config.trading.symbol,
@@ -588,7 +597,7 @@ class SMCEngine:
             setup_tf=setup_tf,
             structure_tf=self._get_structure_tf(),
             bias_tf=self._get_bias_tf(),
-            setup_state={**(setup_state or {}), "timeframe_roles": dict(self.frames),
+            setup_state={**evidence, "timeframe_roles": dict(self.frames),
                          "signal_frames": {"entry": entry_tf, "setup": setup_tf,
                                            "structure": self.frames["structure"], "bias": self.frames["bias"]}},
         )
@@ -1320,6 +1329,11 @@ class SMCEngine:
     # H-03: TradePlan reconfirmation
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _structure_kind(strategy):
+        return {"bos_order_block": "bos", "choch_order_block": "choch",
+                "liquidity_sweep_choch": "choch"}.get(strategy)
+
     def reconfirm_plan(self, plan) -> tuple[bool, str]:
         """Reconfirm the structured setup that produced a TradePlan.
 
@@ -1414,9 +1428,16 @@ class SMCEngine:
             return False, f"Unknown strategy: {strategy!r}"
 
         try:
-            return checker(
+            ok, reason = checker(
                 direction, entry, sl, tp, h4_bias, h1_bias, setup_state,
             )
+            kind = self._structure_kind(strategy)
+            if ok and kind:
+                event = market_structure.event_identity(self.frames["structure" if kind == "bos" else "setup"],
+                                                         kind, required_h4)
+                if not event or setup_state.get("structure_event") != event:
+                    return False, "Original BOS/CHoCH event absent or replaced."
+            return ok, reason
         except Exception as exc:
             logger.exception(
                 "Reconfirmation raised for strategy %s: %s", strategy, exc,

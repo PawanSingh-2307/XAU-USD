@@ -261,42 +261,41 @@ class MarketDataEngine:
 
         return (True, "ok")
 
-    def is_market_data_reliable(self) -> Tuple[bool, str]:
-        """Single fail-closed API for the entry gate (M-10 consumer).
-
-        Returns (ok, reason).
-        Checks: MT5 connectivity, tick freshness, and closed-candle
-        freshness for all required timeframes (h4, h1, m15, m5).
-        First failure short-circuits with its reason.
-        """
+    def health_report(self):
+        """Collect all independent data failures. No strategy or execution permission implied."""
         try:
+            report = mt5_connector.quote_health()
             if not mt5_connector.is_connected():
-                return (False, "MT5 not connected")
+                report["reasons"].append("MT5 identity or connection not verified (not connected)")
         except Exception:
-            logger.exception(
-                "MT5 connectivity check raised during reliability gate."
-            )
-            return (False, "MT5 connectivity check failed")
-
-        try:
-            if not mt5_connector.is_tick_fresh():
-                return (False, "tick is stale or unavailable")
-        except Exception:
-            logger.exception("Tick freshness check raised.")
-            return (False, "tick freshness check failed")
-
+            logger.exception("Market data health sample failed")
+            report = {"reasons": ["UNKNOWN_MARKET_DATA_FAILURE"], "checked_at_utc": datetime.now(timezone.utc).isoformat()}
+        frames = {}
         for tf in ("h4", "h1", "m15", "m5"):
             try:
                 ok, reason = self.is_timeframe_fresh(tf)
             except Exception:
-                logger.exception(
-                    "Timeframe freshness check raised for %s.", tf
-                )
-                return (False, f"{tf} freshness check failed")
+                ok, reason = False, "cannot read completed bars"
+            frames[tf] = {"ok": ok, "reason": reason}
             if not ok:
-                return (False, reason)
+                code = "HISTORICAL_DATA_UNAVAILABLE" if "no closed" in reason else "INCOMPLETE_CANDLE_DATA"
+                if code not in report["reasons"]:
+                    report["reasons"].append(code)
+        report.update(candles=frames, ok=not report["reasons"],
+                      state=report["reasons"][0] if report["reasons"] else "OK")
+        return report
 
-        return (True, "ok")
+    def is_market_data_reliable(self) -> Tuple[bool, str]:
+        report = self.health_report()
+        if report["ok"]:
+            return True, "ok"
+        details = list(report["reasons"])
+        if report.get("raw_tick") is not None:
+            details.append(f"{report.get('symbol')} tick UTC={report.get('tick_utc')}, "
+                           f"age={report.get('age_seconds')}s, checked={report.get('checked_at_utc')}, "
+                           f"profile={report.get('timestamp_zone')}")
+        details.extend(f"{tf}: {v['reason']}" for tf,v in report["candles"].items() if not v["ok"])
+        return False, "; ".join(details)
 
     # ------------------------------------------------------------------
     # Cache initialization and sync (with M-05 validation)

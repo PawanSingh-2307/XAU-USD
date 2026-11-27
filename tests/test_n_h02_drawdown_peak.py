@@ -66,6 +66,11 @@ class _Q:
             return row
         return None
 
+    def update(self, values, **kw):
+        if self.s.write_raises:
+            raise RuntimeError("write failed")
+        return 1
+
     def count(self):
         if self.s.count_exc is not None:
             raise self.s.count_exc
@@ -328,3 +333,7 @@ def test_max_and_emergency_drawdown_fail_closed():
     with patch.object(rm, "_get_peak_equity", return_value=None):
         assert rm._check_max_drawdown(90_000.0) is False
         assert rm._check_emergency_drawdown(90_000.0) is False
+
+def test_peak_ratchet_write_failure_denies_entry():
+    assert _run_peak(RiskManager(), peak_row=_peak_row("90000"), account=_account(100000),
+                     write_raises=True) is None

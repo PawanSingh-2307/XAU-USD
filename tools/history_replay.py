@@ -1,6 +1,6 @@
 """Validate an MT5 bar export and run fixed-parameter chronological evaluations."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import argparse
 import hashlib
 import json
@@ -11,7 +11,7 @@ import pandas as pd
 from src.backtesting.history import read_bars, aggregate, MINUTES
 
 
-def evaluate(data, settings, output):
+def evaluate(data, settings, output, progress=None):
     from tempfile import TemporaryDirectory
 
     if output.exists():
@@ -19,11 +19,11 @@ def evaluate(data, settings, output):
     output.parent.mkdir(exist_ok=True, parents=True)
     with TemporaryDirectory(dir=output.parent) as scratch:
         working = Path(scratch) / "complete"
-        _evaluate(data, settings, working)
+        _evaluate(data, settings, working, progress)
         working.rename(output)
 
 
-def _evaluate(data, settings, output):
+def _evaluate(data, settings, output, progress=None):
     from src.config_loader import config
     from src.database_manager import BacktestConfig
     from src.backtesting.engine import BacktestEngine, BacktestStatus
@@ -76,7 +76,18 @@ def _evaluate(data, settings, output):
         raise ValueError("Specify reviewed margin per lot and stop/freeze levels")
     if data.ticks is not None and settings["price_basis"] != "mid":
         raise ValueError("Tick-derived bars are mid prices")
+    import re
+    currency = settings.get("account_currency")
+    if currency is not None and (not isinstance(currency, str) or not re.fullmatch("[A-Z]{3}", currency)):
+        raise ValueError("Supply a three-letter account currency")
+    linear = settings.get("linear_margin")
+    if linear is not None:
+        if (not currency or not isinstance(linear, dict)
+                or set(linear) != {"leverage", "quote_to_account"}
+                or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in linear.values())):
+            raise ValueError("Linear margin needs account currency, leverage and quote-to-account FX rate")
     info = SimpleNamespace(**spec)
+    info.linear_margin = linear
     bars = data.bars.copy()
     if settings["price_basis"] == "bid":
         bars[["open", "high", "low", "close"]] += (
@@ -87,8 +98,10 @@ def _evaluate(data, settings, output):
         for tf in ("m5", "m15", "h1", "h4")
     }
     strategies = [s.value for s in StrategyType if s.value in config.smc.strategies]
-    if len(strategies) != 6:
-        raise ValueError("Evaluation requires the six configured SMC strategies")
+    selected = settings.get("strategies", strategies)
+    if not selected or len(set(selected)) != len(selected) or set(selected) - set(strategies):
+        raise ValueError("Select distinct configured SMC strategies")
+    groups = [[s] for s in selected] + ([selected] if len(selected)>1 else [])
     periods = list(
         windows(
             settings["start"],
@@ -115,6 +128,11 @@ def _evaluate(data, settings, output):
             "Require adverse cost multiplier >1 and nonnegative minimum delay"
         )
     periods += [("stress-development", *periods[0][1:])]
+    if settings.get("risk_sensitivity",False):
+        periods += [("half-risk-development", *periods[0][1:])]
+    max_pos = settings.get("max_positions", config.trading.max_positions)
+    if type(max_pos) is not int or not 1 <= max_pos <= config.trading.max_positions:
+        raise ValueError("Position cap must be positive and within the configured ceiling")
     if not settings["sessions"] or set(settings["sessions"]) - {
         "london",
         "asian",
@@ -126,8 +144,11 @@ def _evaluate(data, settings, output):
     token = historical_symbol.set(info)
     try:
         for label, left, right in periods:
-            for group in [[s] for s in strategies] + [strategies]:
+            for group in groups:
+                if progress:
+                    progress(completed=len(runs), total=len(periods)*len(groups), window=label)
                 e = BacktestEngine()
+                e.trading_config = replace(e.trading_config, max_positions=max_pos)
                 e.persist_report = False
                 e.ticks = data.ticks
                 e.delay_seconds = delay
@@ -171,6 +192,8 @@ def _evaluate(data, settings, output):
                         )
                     },
                 )
+                if label == "half-risk-development":
+                    cfg.risk_percent /= 2
                 if label == "stress-development":
                     # Observed bid/ask data are immutable. Stress unobserved execution costs.
                     cfg.slippage_pips *= stress
@@ -214,7 +237,7 @@ def _evaluate(data, settings, output):
                         for row in ledger
                     ],
                     cfg.initial_balance,
-                    e.risk_config.broker_day_rollover_hour_utc,
+                    0,  # UTC performance attribution; financing uses the broker boundary.
                 )
                 wins = sum(max(t.net_profit, 0) for t in e.trades)
                 losses = -sum(min(t.net_profit, 0) for t in e.trades)
@@ -247,7 +270,17 @@ def _evaluate(data, settings, output):
 
                 session_filter = SessionFilter()
                 session_net = {}
+                regime_net = {}
                 for row in ledger:
+                    # Classify using the previous twelve completed M5 bars only.
+                    prior = frames["m5"].loc[:row["entry_time"]-pd.Timedelta(minutes=5)].tail(12)
+                    regime = "insufficient history"
+                    if len(prior)==12 and prior.index[-1]-prior.index[0]==pd.Timedelta(minutes=55):
+                        move = prior.iloc[-1].close-prior.iloc[0].open
+                        width = prior.high.max()-prior.low.min()
+                        regime = "range" if abs(move)<=width/2 else "rising" if move>0 else "falling"
+                    row["entry_regime"] = regime
+                    regime_net[regime] = regime_net.get(regime,0)+row["net_profit"]
                     active = (
                         "+".join(
                             k
@@ -258,6 +291,33 @@ def _evaluate(data, settings, output):
                     )
                     session_net[active] = session_net.get(active, 0) + row["net_profit"]
                 metrics["net_by_entry_session"] = session_net
+                metrics["net_by_entry_regime"] = regime_net
+                metrics["loss_rate"] = len([t for t in ledger if t["net_profit"]<0])*100/len(ledger) if ledger else None
+                # The legacy database reports used zero for undefined ratios.
+                # New immutable studies distinguish unavailable estimates from zero.
+                daily = tuple(metrics.get("daily_returns", {}).values())
+                if len(daily) < 2 or max(daily) == min(daily):
+                    metrics["sharpe_ratio"] = None
+                if len(daily) < 2 or not any(x < 0 for x in daily):
+                    metrics["sortino_ratio"] = None
+                if not metrics["max_drawdown"]:
+                    metrics["recovery_factor"] = None
+                if not ledger:
+                    for key in ("win_rate","expectancy","avg_holding_hours","avg_risk_reward","avg_realized_r"):
+                        metrics[key] = None
+                if not any(t["net_profit"] > 0 for t in ledger):
+                    metrics["avg_win"] = None
+                if not any(t["net_profit"] < 0 for t in ledger):
+                    metrics["avg_loss"] = None
+                metrics["risk_adjusted_note"] = "Annualized from observed daily realized returns. Small samples and sparse trading can make ratios unreliable."
+                intervals=sorted((row["entry_time"],row["exit_time"]) for row in ledger)
+                active_seconds=0
+                previous_end=left
+                for opening,closing in intervals:
+                    active_seconds += max(0,(min(right,closing)-max(previous_end,opening,left)).total_seconds())
+                    previous_end = max(previous_end,closing)
+                metrics["time_in_market_percent"] = 100*active_seconds/(right-left).total_seconds()
+
                 metrics["costs"] = {
                     k: sum(row["costs"][k] for row in ledger)
                     for k in ("spread", "commission", "swap", "slippage")
@@ -272,7 +332,7 @@ def _evaluate(data, settings, output):
                         final_balance=report.final_capital,
                         marked_drawdown=report.max_drawdown,
                         decisions=e.plans.events,
-                        assumptions=e.assumptions_applied,
+                        assumptions={**e.assumptions_applied,"account_currency":currency,"linear_margin":linear,"simulation_risk_percent":cfg.risk_percent,"simulation_max_positions":max_pos},
                         metrics=metrics,
                     )
                 )
@@ -297,7 +357,10 @@ def _evaluate(data, settings, output):
     from importlib.metadata import version
     from platform import python_version
 
+    from src.live_session import release_digest
     result = dict(
+        summary_pdf=True,
+        release_sha256=release_digest(),
         runtime={
             "python": python_version(),
             "pandas": version("pandas"),
@@ -339,7 +402,11 @@ def _evaluate(data, settings, output):
         for r in runs
     ]
     all_trades = [
-        dict(label=r["label"], group=",".join(r["strategies"]), start=r["start"], **row)
+        {**row, "label":r["label"], "group":",".join(r["strategies"]), "start":r["start"],
+         **{k:row["costs"][k] for k in ("commission","swap","spread","slippage")},
+         "holding_hours":(row["exit_time"]-row["entry_time"]).total_seconds()/3600,
+         "costs":json.dumps(row["costs"],sort_keys=True,default=str),
+         "legs":json.dumps(row["legs"],sort_keys=True,default=str)}
         for r in runs
         for row in r["ledger"]
     ]
@@ -361,12 +428,22 @@ def _evaluate(data, settings, output):
             "net_profit",
             "realized_r",
             "exit_reason",
+            "sl","tp","planned_rr","net_r","entry_regime","holding_hours",
+            "commission","swap","spread","slippage",
             "costs",
             "legs",
         ],
     ).to_csv(output / "ledger.csv", index=False)
     table = pd.DataFrame(rows)
     table.to_csv(output / "summary.csv", index=False)
+    from src.backtesting.pdf import text_pdf
+    summary_text = ["XAU/USD historical replay | " + ("Synthetic input" if data.metadata["synthetic"] else "Imported history"),
+                    "Simulation is not proof of future performance.", "Dataset SHA-256: " + data.metadata["sha256"],
+                    "Release SHA-256: " + result["release_sha256"], ""]
+    for row in rows:
+        summary_text.extend([row["label"] + " | " + row["strategy"], str(row["start"]) + " to " + str(row["end"]),
+                             f"Trades: {row['trades']}   Final balance: {row['final_balance']:.2f}   Marked drawdown: {row['drawdown']:.2f}", ""])
+    (output/"summary.pdf").write_bytes(text_pdf("\n".join(summary_text)))
     from html import escape
 
     heading = (

@@ -86,7 +86,7 @@ function App() {
           <button type="submit">Sign in</button><p role="status">{loginError || 'Disconnected. Sign in to view the local trading journal.'}</p></form>}
         {signedIn && <button onClick={() => { sessionStorage.removeItem('dashboard_token'); window.location.reload() }}>Sign out</button>}
         {signedIn && <Routes>
-          <Route path="/" element={<Dashboard />} />
+          <Route path="/" element={<Dashboard status={systemStatus} />} />
           <Route path="/positions" element={<Positions />} />
           <Route path="/history" element={<History />} />
           <Route path="/performance" element={<Performance />} />

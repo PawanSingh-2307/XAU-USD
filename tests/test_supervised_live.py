@@ -207,12 +207,19 @@ def test_lost_live_ack_blocks_replay_after_disposal(
         reopened.close()
 
 
+@pytest.mark.parametrize("permission", ["active", "expired", "revoked"])
 def test_protective_hedged_positions_while_live_entry_stop_is_active(
-    approved, monkeypatch
+    approved, monkeypatch, permission
 ):
     from test_hedge_and_readonly import exercise_hedge_tickets
 
     assert rm.risk_manager.is_kill_switch_active()
+    if permission == "revoked":
+        auth.revoke()
+    elif permission == "expired":
+        pid, _, doc, digest = auth._grant
+        auth._grant = pid, datetime.now(timezone.utc) - timedelta(seconds=1), doc, digest
+    assert auth.armed() == (permission == "active")
     exercise_hedge_tickets(approved.rig, monkeypatch)
     assert rm.risk_manager.is_kill_switch_active()
 

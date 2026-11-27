@@ -29,6 +29,7 @@ class StructureState:
     swing_lows: List[SwingPoint]
     bias: str
     key_levels: Dict[str, float]
+    event: Optional[dict] = None
 
 
 class MarketStructureAnalyzer:
@@ -264,7 +265,18 @@ class MarketStructureAnalyzer:
         if timestamp is None:
             timestamp = datetime.now(timezone.utc)
 
+        event = None
+        for kind in ("bos", "choch"):
+            if getattr(structure, f"{kind}_detected"):
+                direction = getattr(structure, f"last_{kind}_direction")
+                index = getattr(structure, f"last_{kind}_index")
+                swing = (swing_highs if direction == "bullish" else swing_lows)[-1]
+                event = dict(kind=kind, timeframe=timeframe, direction=direction,
+                             confirmation=candles[index].timestamp.isoformat(),
+                             pivot=candles[swing.index].timestamp.isoformat(), level=float(swing.price))
+
         return StructureState(
+            event=event,
             timeframe=timeframe,
             timestamp=timestamp,
             structure=structure,
@@ -292,6 +304,13 @@ class MarketStructureAnalyzer:
             return max(swings, key=lambda item: item.timestamp)
 
         return swings[-1]
+
+    def event_identity(self, timeframe, kind, direction):
+        state = self.get_structure(timeframe)
+        event = state.event if state else None
+        if event and event["kind"] == kind and event["direction"] == direction:
+            return dict(event)
+        return None
 
     def get_structure(
         self,

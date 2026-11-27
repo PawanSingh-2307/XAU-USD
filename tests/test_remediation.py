@@ -87,7 +87,7 @@ def test_raw_protection(monkeypatch, buy, sl, magic, ok):
     monkeypatch.setattr(c, "_safety_precheck", lambda **kw: None)
     monkeypatch.setattr(c, "_warn_on_mode_mismatch_for_safety_op", lambda: None)
     monkeypatch.setattr(c, "_get_raw_symbol_info", lambda symbol: NS(
-        point=.01, digits=2, trade_stops_level=1, trade_freeze_level=1))
+        point=.01, trade_tick_size=.01, digits=2, trade_stops_level=1, trade_freeze_level=1))
     monkeypatch.setattr(mt5, "symbol_info_tick", lambda symbol: NS(bid=100, ask=101))
     send = Mock(return_value=NS(retcode=mt5.TRADE_RETCODE_DONE, comment=""))
     monkeypatch.setattr(mt5, "order_send", send)

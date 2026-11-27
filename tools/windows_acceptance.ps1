@@ -14,6 +14,12 @@ try {
     Invoke-Checked $Python @('-m','pip','install','--only-binary=:all:','--require-hashes','-r','requirements-windows.lock')
     Invoke-Checked $Python @('-m','pip','check')
     Invoke-Checked $Python @('tools/offline_tests.py','-q','--tb=short')
+    Push-Location (Join-Path $PSScriptRoot '..\dashboard\frontend')
+    try {
+        Invoke-Checked node @('-e', "if (process.versions.node.split('.')[0] !== '24') process.exit(1)")
+        Invoke-Checked npm.cmd @('ci','--no-audit','--no-fund')
+        Invoke-Checked npm.cmd @('run','build')
+    } finally { Pop-Location }
     if ($ReadOnly) {
         if (!$Symbol -or $MaxQuoteAge -le 0) { throw 'Supply approved exact symbol and positive max quote age (seconds).' }
         Invoke-Checked $Python @('-m','tools.mt5_readonly','--symbol',$Symbol,'--max-age',$MaxQuoteAge.ToString([Globalization.CultureInfo]::InvariantCulture))

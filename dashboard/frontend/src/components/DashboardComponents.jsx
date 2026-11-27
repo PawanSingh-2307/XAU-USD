@@ -26,62 +26,11 @@ export function StatCard({ label, value, icon, trend, trendPositive, positive, w
 }
 
 export function MarketPanel({ market, tick }) {
-  const [price, setPrice] = React.useState(tick?.last || market?.tick?.last || 0)
-
-  React.useEffect(() => {
-    if (tick?.last) setPrice(tick.last)
-  }, [tick])
-
-  const spread = market?.spread_pips || 0
-  const highSpread = market?.high_spread
-
-  return (
-    <div className="card">
-      <div className="card-header">
-        <span className="card-title">Market Monitor</span>
-        <span className={`badge ${highSpread ? 'badge-red' : 'badge-green'}`}>
-          {highSpread ? 'HIGH SPREAD' : 'NORMAL'}
-        </span>
-      </div>
-
-      <div style={{ textAlign: 'center', padding: '20px 0' }}>
-        <div className="stat-value mono" style={{ fontSize: '36px', marginBottom: '8px' }}>
-          {price.toFixed(2)}
-        </div>
-        <div style={{ display: 'flex', justifyContent: 'center', gap: '20px', color: 'var(--text-secondary)', fontSize: '14px' }}>
-          <span>Bid: {market?.tick?.bid?.toFixed(2) || 'N/A'}</span>
-          <span>Ask: {market?.tick?.ask?.toFixed(2) || 'N/A'}</span>
-        </div>
-        <div style={{ marginTop: '12px', display: 'flex', justifyContent: 'center', gap: '20px' }}>
-          <span className={`badge ${highSpread ? 'badge-red' : 'badge-green'}`}>
-            Spread: {formatPips(spread)}
-          </span>
-          <span className="badge badge-blue">
-            Session: {market?.session?.active_session?.toUpperCase() || 'CLOSED'}
-          </span>
-        </div>
-      </div>
-
-      <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: '16px', marginTop: '16px' }}>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px' }}>
-          <div>
-            <div className="stat-label">Floating P/L</div>
-            <div className="mono" style={{ color: 'var(--accent-green)' }}>${(market?.account?.floating_pl || 0).toFixed(2)}</div>
-          </div>
-          <div>
-            <div className="stat-label">Free Margin</div>
-            <div className="mono">${(market?.account?.free_margin || 0).toFixed(2)}</div>
-          </div>
-          <div>
-            <div className="stat-label">Margin Level</div>
-            <div className="mono" style={{ color: (market?.account?.margin_level || 0) < 200 ? 'var(--accent-red)' : 'var(--text-primary)' }}>
-              {(market?.account?.margin_level || 0).toFixed(1)}%
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  )
+  const quote = tick ?? market?.tick
+  return <section className="card"><h3>Market monitor</h3>
+    <p>Bid: {formatNumber(quote?.bid, 3)} · Ask: {formatNumber(quote?.ask, 3)}</p>
+    <p>Spread: {formatPips(market?.spread_pips)} · Configured session: {market?.session?.active_session || 'None reported'}</p>
+  </section>
 }
 
 export function StructurePanel({ structure }) {
@@ -276,7 +225,7 @@ function EmergencyResultPanel({ result, onDismiss }) {
   const body = result.body || {}
 
   const state = body.state || 'unknown'
-  const flattened = body.flattened === true
+  const flattened = body.account_verified_flat === true
   const killVerified = body.kill_switch_verified === true
 
   const closed = body.closed
@@ -655,18 +604,12 @@ export function ControlPanel({ positions, account, botState }) {
         return
       }
 
-      if (action === 'pause') {
-        await api.post('/api/control/pause')
-      } else if (action === 'resume') {
-        await api.post('/api/control/resume')
-      } else if (action === 'close_all') {
-        await api.post('/api/control/close_all')
-      } else if (action === 'shutdown') {
-        await api.post('/api/control/shutdown')
-      }
+      const endpoint = {pause:'pause', resume:'resume', close_all:'close_all', shutdown:'shutdown'}[action]
+      if (!endpoint) return
+      const {data} = await api.post('/api/control/'+endpoint)
+      if (data.ok !== true) throw Error(data.reason || data.error || 'Action was not confirmed')
       // Refresh will happen via WebSocket
     } catch (err) {
-      console.error('Action failed:', err)
       alert('Action failed: ' + err.message)
     } finally {
       setActionLoading(null)

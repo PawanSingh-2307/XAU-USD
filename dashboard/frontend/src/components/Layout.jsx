@@ -63,11 +63,11 @@ export function Header({ systemStatus, onMenuClick }) {
       <div className="header-status">
         {systemStatus?.trading_mode?.toUpperCase() === 'LIVE'
           ? <strong role="status" style={{color:'var(--accent-red)'}}>LIVE · {systemStatus.live_console_grant ? 'console grant active' : 'DISABLED'} · {systemStatus.account?.margin_mode || 'account unverified'}</strong>
-          : <span>{systemStatus?.account?.is_demo === true ? (systemStatus.demo_mutations_enabled ? 'DEMO verified · submissions enabled' : 'DEMO verified · submissions disabled') : 'Account unverified'} · LIVE disabled</span>}
+          : <span>{systemStatus?.account?.is_demo === true ? (systemStatus.demo_mutations_enabled ? 'DEMO verified · operator opt-in enabled' : 'DEMO verified · submissions disabled') : 'Account unverified'} · LIVE disabled</span>}
         {systemStatus && (
-          <div className={`status-badge ${getStatusColor(systemStatus.bot_state)}`}>
+          <div className={`status-badge ${getStatusColor(systemStatus.trading_paused ? "paused" : systemStatus.bot_state)}`}>
             <Circle className="status-dot" size={8} />
-            <span>{getStatusLabel(systemStatus.bot_state)}</span>
+            <span>{getStatusLabel(systemStatus.trading_paused && systemStatus.bot_state === "running" ? "paused" : systemStatus.bot_state)}</span>
           </div>
         )}
         {systemStatus && (

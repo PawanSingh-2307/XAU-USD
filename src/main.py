@@ -40,6 +40,10 @@ class TradingAgent:
     def __init__(self):
         self._running = False
         self._paused = True
+        self._operator_hold = False
+        self._health_failures = 0
+        self._health_alert_paused = None
+        self._disconnect_alerted = False
         self._shutdown_requested = False
         self._shutdown_task = None
         self._mt5_attempted = False
@@ -369,8 +373,7 @@ class TradingAgent:
             if int(account.login) != int(allowed_login):
                 raise RuntimeError(
                     "Connected LIVE account does not match the approved "
-                    f"account. Expected {allowed_login}, "
-                    f"connected to {account.login}."
+                    "account."
                 )
 
         else:
@@ -379,9 +382,8 @@ class TradingAgent:
             )
 
         logger.debug(
-            "MT5 account verified: mode=%s login=%s server=%s",
+            "MT5 account verified: mode=%s server=%s",
             actual_mode,
-            account.login,
             account.server
         )
 
@@ -580,7 +582,7 @@ class TradingAgent:
             if self._current_mode == "LIVE":
                 live_session.recovered()
 
-            self._last_health_check = time.time()
+            self._last_health_check = time.monotonic()
             self._last_daily_report_date = datetime.now(
                 timezone.utc
             ).date()
@@ -611,6 +613,7 @@ class TradingAgent:
 
             if self._telegram_ready:
                 await telegram_bot.notify_startup()
+                await self._notify_health_transition()
 
             await self._main_loop()
 
@@ -622,7 +625,7 @@ class TradingAgent:
                 exc
             )
 
-            self._pause_trading()
+            self._pause_entries()
 
             if self._telegram_ready:
                 try:
@@ -664,18 +667,26 @@ class TradingAgent:
 
     async def _main_loop(self):
         while self._running and not self._shutdown_requested:
-            loop_start = time.time()
+            loop_start = time.monotonic()
 
             try:
                 if (
-                    time.time() - self._last_health_check
-                    >= self._health_check_interval
+                    time.monotonic() - self._last_health_check
+                    >= self._retry_delay()
                 ):
-                    await self._health_check()
-                    self._last_health_check = time.time()
+                    self._last_health_check = time.monotonic()
+                    try:
+                        await self._health_check()
+                    except Exception:
+                        self._pause_entries()
+                        raise
+                    finally:
+                        self._health_failures = min(5, self._health_failures + 1) if self._paused else 0
+                        self._last_health_check = time.monotonic()
+                        await self._notify_health_transition()
 
                 if not mt5_connector.is_connected():
-                    self._pause_trading()
+                    self._pause_entries()
 
                     logger.warning(
                         "MT5 disconnected. Trading and position "
@@ -730,7 +741,7 @@ class TradingAgent:
                 )
 
                 if self._error_count >= self._max_errors:
-                    self._pause_trading()
+                    self._pause_entries()
 
                     if self._telegram_ready:
                         try:
@@ -743,7 +754,7 @@ class TradingAgent:
                                 "Telegram error notification failed."
                             )
 
-            elapsed = time.time() - loop_start
+            elapsed = time.monotonic() - loop_start
 
             await asyncio.sleep(
                 max(0.1, self._analysis_interval - elapsed)
@@ -751,7 +762,7 @@ class TradingAgent:
 
     def _should_analyze(self) -> bool:
         return (
-            time.time() - self._last_analysis_time
+            time.monotonic() - self._last_analysis_time
             >= self._analysis_interval
         )
 
@@ -761,7 +772,7 @@ class TradingAgent:
 
     async def _trading_cycle(self):
         """Phase 1 & 2: Market Analysis and Trade Plan Creation."""
-        self._last_analysis_time = time.time()
+        self._last_analysis_time = time.monotonic()
 
         gate_result = self._entry_gate.check()
         if not gate_result.ok:
@@ -778,7 +789,7 @@ class TradingAgent:
             raise
 
         if not signals:
-            now = time.time()
+            now = time.monotonic()
 
             if (
                 now - self._last_waiting_log
@@ -845,8 +856,11 @@ class TradingAgent:
                         plan.entry_price,
                         plan.strategy
                     )
+                if self._telegram_ready:
+                    await telegram_bot.notify("Strategy signal recorded",
+                        f"{trading_signal.direction.value} {trading_signal.symbol} · {trading_signal.strategy.value}. Waiting for reconfirmation.")
             except Exception:
-                logger.exception("Failed to create TradePlan")
+                logger.exception("Failed to process new trade plan")
 
     # =========================================================
     # TRADE PLAN PROCESSING
@@ -1077,7 +1091,7 @@ class TradingAgent:
                 )
                 order_executor.close_all_positions(reason="EMERGENCY_DRAWDOWN")
                 risk_manager.set_kill_switch(True, "Emergency drawdown threshold breached")
-                self._pause_trading()
+                self._pause_entries()
                 
                 if self._telegram_ready:
                     await telegram_bot.notify_error(
@@ -1203,7 +1217,7 @@ class TradingAgent:
                         getattr(close_result, "error_message", "unknown error"),
                     )
 
-                    self._pause_trading()
+                    self._pause_entries()
 
 
     # =========================================================
@@ -1347,15 +1361,41 @@ class TradingAgent:
     # HEALTH CHECKS AND RECONNECTION
     # =========================================================
 
+    def _retry_delay(self):
+        base = self._health_check_interval
+        return min(base * (2 ** self._health_failures), max(120, base))
+
+    async def _notify_health_transition(self):
+        if self._health_alert_paused == self._paused:
+            return
+        former = self._health_alert_paused
+        self._health_alert_paused = self._paused
+        from src.database_manager import HealthEvent
+        reason = ((getattr(self._entry_gate, "last_observation", None) or {}).get("reason") or "Gate not sampled")
+        try:
+            db_manager.add(HealthEvent(environment=config.trading.mode.lower(), paused=self._paused,
+                                       reason=reason[:256]))
+        except Exception:
+            logger.exception("Cannot record entry health transition")
+            self._pause_entries()
+            self._health_alert_paused = None
+        if self._telegram_ready and (self._paused or former is True):
+            state = "paused; inspect the entry gate diagnostics" if self._paused else "resumed after reconciliation and gate checks"
+            try:
+                await telegram_bot._send_message(f"{datetime.now(timezone.utc).isoformat()} UTC: new entries {state}.")
+            except Exception:
+                logger.warning("Entry state notification unavailable")
+
     async def _health_check(self):
         if not mt5_connector.is_connected():
             logger.warning(
                 "MT5 connection lost. Attempting reconnection..."
             )
 
-            self._pause_trading()
+            self._pause_entries()
 
-            if self._telegram_ready:
+            if self._telegram_ready and not self._disconnect_alerted:
+                self._disconnect_alerted = True
                 await telegram_bot.notify_connection_lost()
 
             if not mt5_connector.reconnect():
@@ -1364,6 +1404,7 @@ class TradingAgent:
                 )
                 return
 
+            self._disconnect_alerted = False
             logger.info("MT5 reconnected.")
 
             self._verify_current_connection()
@@ -1400,7 +1441,7 @@ class TradingAgent:
                 reconciliation_ok = bool(reconciled)
 
                 if not reconciled:
-                    self._pause_trading()
+                    self._pause_entries()
                     unresolved = trade_manager.get_unresolved_tickets()
                     logger.error(
                         "Broker reconciliation incomplete; new entries "
@@ -1410,7 +1451,7 @@ class TradingAgent:
                 logger.exception(
                     "Periodic broker reconciliation failed."
                 )
-                self._pause_trading()
+                self._pause_entries()
 
         # Phase 3D: surface stuck pending-cancel attempts. Not a pause
         # trigger — stuck cancels are a housekeeping issue, not a safety
@@ -1428,7 +1469,12 @@ class TradingAgent:
                 "Could not check stuck pending cancellations."
             )
 
-        if self._paused and not self._shutdown_requested:
+        if not self._paused and not self._shutdown_requested:
+            ok, reason = market_data.is_market_data_reliable()
+            if not ok:
+                self._pause_entries()
+                logger.warning("New entries paused: %s", reason)
+        if self._paused and not self._shutdown_requested and not self._operator_hold:
             # H-05: the health monitor must not un-pause unless
             # reconciliation succeeded *this cycle*. The gate's
             # reconciliation check reads the persisted marker; if the
@@ -1441,15 +1487,15 @@ class TradingAgent:
                 )
             else:
                 probe = self._entry_gate.probe()
-                if probe.ok:
+                if probe.ok and not self._operator_hold and not self._shutdown_requested:
                     self._paused = False
                     self._error_count = 0
                     logger.info(
                         "Health checks passed. New entries resumed."
                     )
                 else:
-                    logger.debug(
-                        "Health probe: still blocked - %s", probe.reason
+                    logger.info(
+                        "Health probe: still blocked - %s (bounded retry, failures=%d)", probe.reason, self._health_failures
                     )
 
     # =========================================================
@@ -1457,6 +1503,11 @@ class TradingAgent:
     # =========================================================
 
     def _pause_trading(self):
+        # Operator hold must survive a successful automatic health probe.
+        self._operator_hold = True
+        self._pause_entries()
+
+    def _pause_entries(self):
         if not self._paused:
             logger.warning("New trading entries paused.")
 
@@ -1471,6 +1522,7 @@ class TradingAgent:
 
         probe = self._entry_gate.probe()
         if probe.ok:
+            self._operator_hold = False
             self._paused = False
             self._error_count = 0
             logger.info("Trading entries resumed through Telegram.")

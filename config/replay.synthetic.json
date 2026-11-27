@@ -1,4 +1,5 @@
 {
+  "account_currency":"USD",
   "dataset": {"broker": "synthetic fixture", "symbol": "GOLD", "frame": "m5", "zone": "UTC", "as_of": "2024-01-02T12:00:00Z", "synthetic": true},
   "symbol_spec": {"name":"GOLD","point":0.01,"digits":2,"tick_size":0.01,"tick_value":1.0,"contract_size":100,"volume_min":0.01,"volume_max":10,"volume_step":0.01,"stops_level":10,"freeze_level":5,"margin_per_lot":2000,"swap_long":0,"swap_short":0},
   "start":"2024-01-02T10:00:00Z","train_days":1,"validation_start":"2024-01-02T10:30:00Z","split":"2024-01-02T11:00:00Z","end":"2024-01-02T12:00:00Z","fold_days":1,

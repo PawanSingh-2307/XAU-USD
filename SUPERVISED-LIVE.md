@@ -14,4 +14,10 @@ The external UTF-8 JSON review document binds login, server, currency, symbol, m
 
 The future supervised entry point is python -m tools.supervised_session PATH_TO_APPROVED_REVIEW_JSON from a local interactive console. It displays a fresh random challenge, logs approval, acquires the process lock, binds the verified account, and runs reconciliation. A process exit, PID change, expiry or revocation invalidates the grant; restart requires a new interactive confirmation. A changed contract, margin mode, account/currency, server, permissions, unhealthy storage, unresolved intent or kill switch blocks new entries. A dashboard bearer credential cannot mint a LIVE grant.
 
-Keep MT5 visible and supervised while exposure exists. Activating the kill switch blocks new entries while allowing owned protective actions with valid identity and session. Revoking the session denies *all* further LIVE mutations, including protective changes and cancellation: use the verified terminal to supervise any remaining positions and pending orders. Revocation cannot recall an in-flight accepted request, and a hung native call can delay revocation. A success retcode is not proof of the final position. Reconcile each request, broker order, deals, position identifier/ticket, remaining volume and stop before retry or restart.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3586909e8cb962cd561d22722b0f2abeaaffb667602be853e7813cc35fba281c -->
+
+Keep MT5 visible and supervised while exposure exists. Activating the kill switch blocks new entries while allowing owned protective actions with valid identity and session. Expiry or revocation denies entries. Only the same already-bound process retains its approved identity for verified owned cancellation, closure, partial closure, or a tighter stop with unchanged TP. Restart or a disconnected terminal requires direct operator supervision. Do not assume a pending reduction was accepted. Revocation cannot recall an in-flight accepted request, and a hung native call can delay revocation. A success retcode is not proof of the final position. Reconcile each request, broker order, deals, position identifier/ticket, remaining volume and stop before retry or restart.
+
+<!-- /coderabbit-ai-generated:v1 -->

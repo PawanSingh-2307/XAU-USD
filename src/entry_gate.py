@@ -35,6 +35,9 @@ class GateResult:
         return self.ok
 
 
+from datetime import timedelta
+
+
 class EntryGate:
     """Central, fail-closed entry permission gate."""
 
@@ -43,6 +46,7 @@ class EntryGate:
         is_paused_getter: Optional[Callable[[], bool]] = None,
         is_shutdown_getter: Optional[Callable[[], bool]] = None,
     ):
+        self.last_observation = None
         self._is_paused_getter: Optional[Callable[[], bool]] = is_paused_getter
         self._is_shutdown_getter: Optional[Callable[[], bool]] = is_shutdown_getter
 
@@ -66,14 +70,22 @@ class EntryGate:
 
     def check(self) -> GateResult:
         """Full gate: honour pause. Use before every order submission."""
-        return self._run(require_unpaused=True)
+        return self._observe(require_unpaused=True)
 
     def probe(self) -> GateResult:
         """Probe that ignores the pause flag (startup, health, resume).
 
         Every other check still applies; still fails closed.
         """
-        return self._run(require_unpaused=False)
+        return self._observe(require_unpaused=False)
+
+    def _observe(self, require_unpaused):
+        from datetime import datetime, timezone
+        result = self._run(require_unpaused=require_unpaused)
+        self.last_observation = dict(at=datetime.now(timezone.utc).isoformat(),
+                                     kind="submission" if require_unpaused else "probe",
+                                     ok=result.ok, reason=result.reason, checks=dict(result.checks))
+        return result
 
     # ------------------------------------------------------------------
     # Internals
@@ -324,7 +336,7 @@ class EntryGate:
 
         # 11. Daily trade limit
         try:
-            today_start = risk_manager._get_broker_day_start_utc()
+            today_start = risk_manager._get_risk_day_start_utc()
             if today_start is None:
                 return fail("daily_trades", "Invalid broker-day configuration.")
             env = str(config.trading.mode).lower()
@@ -334,6 +346,7 @@ class EntryGate:
                     .filter(
                         ClosedTrade.environment == env,
                         ClosedTrade.time_close >= today_start,
+                        ClosedTrade.time_close < today_start + timedelta(days=1),
                     )
                     .count()
                 )
@@ -343,6 +356,7 @@ class EntryGate:
                         ExecutedOrder.environment == env,
                         ExecutedOrder.time_close.is_(None),
                         ExecutedOrder.time_open >= today_start,
+                        ExecutedOrder.time_open < today_start + timedelta(days=1),
                     )
                     .count()
                 )
@@ -363,7 +377,7 @@ class EntryGate:
             ok=True,
             reason="OK",
             checks=dict(checks),
-            token=_issue_gate_token(),
+            token=_issue_gate_token() if require_unpaused else "",
         )
 
 

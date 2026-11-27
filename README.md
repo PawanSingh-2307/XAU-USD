@@ -1,6 +1,20 @@
 # Claude-XAU-USD
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:60d5a562b361e87963ee5ab57694b00415f4493a7c9d111bcefb02cbc6007a30 -->
+
 A project for [Claude-XAU-USD](https://github.com/Pawan-Builds/Claude-XAU-USD)
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:30b0ed7a3b22a7f8a68b4b4c7618c7a42b1215d752b89fe9d307ca88aa45b2fd -->
+
+Start with the [platform, dashboard and deployment guide](PLATFORM-GUIDE.md), [account profiles](ACCOUNT-PROFILES.md), [strategy reference](STRATEGIES.md), and [Windows read-only acceptance](FINAL-ACCEPTANCE.md). Historical pass counts describe earlier revisions.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Description
 
@@ -120,7 +134,13 @@ will not resume until `EntryGate.probe()` and
 
 ## Risk configuration
 
-Set `risk.broker_day_rollover_hour_utc` to the opening hour of your broker day in UTC (integer 0–23). The supplied configuration uses 0. A broker that changes its offset seasonally requires a configuration update and restart. A change of boundary may require reconstruction of the daily baseline from broker history.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8411be88e2a89a3b90b9075c135e3fdcaf3d82073f7b11f72cf1a49d95469544 -->
+
+The application risk day starts at 00:00 UTC. The integer `risk.broker_day_rollover_hour_utc` (0–23) represents the reviewed financing boundary only. A seasonal broker rollover change does not change the application risk day. See [risk and account profiles](ACCOUNT-PROFILES.md).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 `POST /api/risk/config` persists risk overrides (risk %, max positions,

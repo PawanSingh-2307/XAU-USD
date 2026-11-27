@@ -145,7 +145,9 @@ def _empty_metrics() -> Dict[str, Any]:
 
 def _calculate_equity_curve(trades: List[TradeMetrics], initial_capital: float) -> List[Dict]:
     """Calculate equity curve points."""
-    curve = [{"date": trades[0].entry_time.isoformat() if trades else datetime.now().isoformat(),
+    if not trades:
+        return []
+    curve = [{"date": min(t.entry_time for t in trades).isoformat(),
               "equity": initial_capital, "balance": initial_capital, "drawdown": 0, "drawdown_pct": 0}]
 
     equity = initial_capital

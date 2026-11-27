@@ -13,6 +13,11 @@ from src.logger import get_logger
 logger = get_logger(__name__)
 
 
+EXECUTION_LIMITS = ("Simulation only: sampled quotes cannot establish broker fill probability, queue "
+                    "priority, outages or available volume. Bar replay cannot recover the intrabar path. "
+                    "Financing and margin depend on the supplied assumptions.")
+
+
 class ReportGenerator:
     """Generates and exports backtest reports."""
 
@@ -47,6 +52,7 @@ class ReportGenerator:
             metrics["profit_factor"] = "inf"
 
         return {
+            "execution_limitations": EXECUTION_LIMITS,
             "config": {
                 "name": config.name,
                 "broker_day_rollover_hour_utc": rollover,
@@ -117,7 +123,7 @@ class ReportGenerator:
     def export_json(self, report_data: Dict[str, Any], filename: str = None) -> str:
         """Export report as JSON."""
         if not filename:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             filename = f"backtest_report_{timestamp}.json"
 
         filepath = self.reports_dir / filename
@@ -130,7 +136,7 @@ class ReportGenerator:
     def export_csv(self, trades: List[BacktestTrade], filename: str = None) -> str:
         """Export trades as CSV."""
         if not filename:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             filename = f"backtest_trades_{timestamp}.csv"
 
         filepath = self.reports_dir / filename
@@ -154,27 +160,21 @@ class ReportGenerator:
         return str(filepath)
 
     def export_pdf(self, report_data: Dict[str, Any], filename: str = None) -> str:
-        """Export report as PDF (placeholder - requires fpdf2 or reportlab)."""
-        if not filename:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"backtest_report_{timestamp}.pdf"
-
-        filepath = self.reports_dir / filename
-
-        # For now, create a text-based report that can be converted to PDF
-        text_content = self._generate_text_report(report_data)
-        text_file = filepath.with_suffix(".txt")
-        with open(text_file, "w") as f:
-            f.write(text_content)
-
-        logger.info(f"Text report exported to {text_file} (PDF generation requires additional library)")
-        return str(text_file)
+        """Export the stored report using an offline text PDF renderer."""
+        from src.backtesting.pdf import text_pdf
+        filename = filename or datetime.now(timezone.utc).strftime("backtest_%Y%m%dT%H%M%S%fZ.pdf")
+        if Path(filename).name != filename or Path(filename).suffix.lower() != ".pdf":
+            raise ValueError("Supply a PDF filename without a directory")
+        target = self.reports_dir / filename
+        target.write_bytes(text_pdf(self._generate_text_report(report_data)))
+        return str(target)
 
     def _generate_text_report(self, report_data: Dict[str, Any]) -> str:
         """Generate text report."""
         lines = []
         lines.append("=" * 60)
         lines.append("XAU/USD SMC BACKTEST REPORT")
+        lines.append(EXECUTION_LIMITS)
         lines.append("=" * 60)
         lines.append(f"Generated: {report_data['generated_at']}")
         lines.append("")
@@ -277,6 +277,7 @@ def list_reports(limit: int = 50) -> List[Dict[str, Any]]:
         {
             "id": r.id,
             "config_id": r.config_id,
+            "execution_limitations": EXECUTION_LIMITS,
             "start_date": r.start_date.isoformat(),
             "end_date": r.end_date.isoformat(),
             "initial_capital": r.initial_capital,
@@ -305,6 +306,7 @@ def compare_reports(report_ids: List[int]) -> Dict[str, Any]:
         return {"error": "No valid reports"}
 
     comparison = {
+        "execution_limitations": EXECUTION_LIMITS,
         "reports": [],
         "best_net_profit": None,
         "best_win_rate": None,

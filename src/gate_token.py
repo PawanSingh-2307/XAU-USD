@@ -35,9 +35,9 @@ _LOCK = Lock()
 
 
 def issue() -> str:
-    """Return a fresh token: ``<nonce>.<expires_epoch>.<sig_hex>``."""
+    """Return a fresh token: ``<nonce>.<expires_monotonic>.<sig_hex>``."""
     nonce = secrets.token_hex(16)
-    expires = int(time.time()) + _TTL_SECONDS
+    expires = int(time.monotonic()) + _TTL_SECONDS
     message = f"{nonce}:{expires}".encode("ascii")
     signature = hmac.new(_SECRET, message, hashlib.sha256).hexdigest()
     return f"{nonce}.{expires}.{signature}"
@@ -65,8 +65,8 @@ def consume(token: Optional[str]) -> bool:
     except ValueError:
         return False
 
-    now = int(time.time())
-    if expires < now:
+    now = int(time.monotonic())
+    if expires <= now:
         return False
 
     with _LOCK:

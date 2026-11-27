@@ -1,5 +1,4 @@
 import { useState, useEffect } from 'react'
-import { useWebSocket } from '../services/websocket'
 
 export function useLiveUpdate() {
   const [liveData, setLiveData] = useState({
@@ -9,19 +8,10 @@ export function useLiveUpdate() {
     botState: 'stopped'
   })
 
-  const { lastMessage } = useWebSocket(new URL('/ws', window.location.href.replace(/^http/, 'ws')).href, {
-    onMessage: (data) => {
-      if (data.type === 'live_update') {
-        setLiveData(prev => ({
-          ...prev,
-          tick: data.tick,
-          account: data.account,
-          positions: data.positions,
-          botState: data.bot_state
-        }))
-      }
-    }
-  })
-
+  useEffect(() => {
+    const onTick = ({detail:d}) => setLiveData({tick:d.tick,account:d.account,positions:d.positions,botState:d.bot_state})
+    window.addEventListener('live-update', onTick)
+    return () => window.removeEventListener('live-update', onTick)
+  }, [])
   return liveData
 }

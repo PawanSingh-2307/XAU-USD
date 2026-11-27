@@ -1,5 +1,5 @@
 export function formatCurrency(value) {
-  if (value === null || value === undefined) return '$0.00'
+  if (value === null || value === undefined) return 'Unavailable'
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
     currency: 'USD',
@@ -9,7 +9,7 @@ export function formatCurrency(value) {
 }
 
 export function formatNumber(value, decimals = 2) {
-  if (value === null || value === undefined) return '0'
+  if (value === null || value === undefined) return 'Unavailable'
   return new Intl.NumberFormat('en-US', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals
@@ -17,18 +17,20 @@ export function formatNumber(value, decimals = 2) {
 }
 
 export function formatPips(value) {
-  if (value === null || value === undefined) return '0 pips'
+  if (value === null || value === undefined) return 'Unavailable'
   return `${value.toFixed(1)} pips`
 }
 
 export function formatPercent(value, decimals = 1) {
-  if (value === null || value === undefined) return '0%'
+  if (value === null || value === undefined) return 'Unavailable'
   return `${value.toFixed(decimals)}%`
 }
 
 export function formatDateTime(dateString) {
   if (!dateString) return 'N/A'
-  return new Date(dateString).toLocaleString('en-US', {
+  if (!/(Z|[+-]\d{2}:\d{2})$/i.test(dateString)) return String(dateString) + ' (zone unverified)'
+  return new Date(dateString).toLocaleString('en-GB', {
+    timeZone: 'UTC', timeZoneName: 'short',
     year: 'numeric',
     month: 'short',
     day: 'numeric',

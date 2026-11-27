@@ -56,7 +56,7 @@ export default function History() {
     if (filters.strategy && trade.strategy !== filters.strategy) return false
     if (filters.exitReason && trade.exit_reason !== filters.exitReason) return false
     if (filters.dateFrom && trade.exit_time < filters.dateFrom) return false
-    if (filters.dateTo && trade.exit_time > filters.dateTo) return false
+    if (filters.dateTo && trade.exit_time?.slice(0, 10) > filters.dateTo) return false
     return true
   }).sort((a, b) => {
     const aVal = a[sortConfig.key]

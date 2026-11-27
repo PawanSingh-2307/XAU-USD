@@ -256,7 +256,7 @@ class TestMarketDataReliable:
         engine = MarketDataEngine()
         with patch("src.market_data.mt5_connector") as mock_conn:
             mock_conn.is_connected.return_value = True
-            mock_conn.is_tick_fresh.return_value = True
+            mock_conn.quote_health.return_value = {"reasons": []}
             with patch.object(
                 engine, "is_timeframe_fresh",
                 return_value=(True, "ok"),
@@ -268,6 +268,7 @@ class TestMarketDataReliable:
         engine = MarketDataEngine()
         with patch("src.market_data.mt5_connector") as mock_conn:
             mock_conn.is_connected.return_value = False
+            mock_conn.quote_health.return_value = {"reasons": ["TERMINAL_DISCONNECTED"]}
             ok, reason = engine.is_market_data_reliable()
         assert ok is False
         assert "not connected" in reason.lower()
@@ -276,7 +277,7 @@ class TestMarketDataReliable:
         engine = MarketDataEngine()
         with patch("src.market_data.mt5_connector") as mock_conn:
             mock_conn.is_connected.return_value = True
-            mock_conn.is_tick_fresh.return_value = False
+            mock_conn.quote_health.return_value = {"reasons": ["STALE_TICK"]}
             ok, reason = engine.is_market_data_reliable()
         assert ok is False
         assert "tick" in reason.lower()
@@ -289,7 +290,7 @@ class TestMarketDataReliable:
 
         with patch("src.market_data.mt5_connector") as mock_conn:
             mock_conn.is_connected.return_value = True
-            mock_conn.is_tick_fresh.return_value = True
+            mock_conn.quote_health.return_value = {"reasons": []}
             with patch.object(
                 engine, "is_timeframe_fresh",
                 side_effect=_fresh,

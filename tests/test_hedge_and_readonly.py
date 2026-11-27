@@ -98,8 +98,8 @@ def test_read_only_probe_never_submits_and_rechecks_identity(rig, monkeypatch):
         symbols_get=lambda: [info],
         symbol_info=lambda sym: info,
         terminal_info=lambda: NS(connected=True, trade_allowed=False, build=0),
-        copy_ticks_range=lambda *a: [{}],
-        copy_rates_from_pos=lambda *a: [{"time": 1}, {"time": 2}],
+        copy_ticks_range=lambda *a: [{"time": int(a[2].timestamp()), "time_msc": int(a[2].timestamp()*1000)}],
+        copy_rates_from_pos=lambda *a: [{"time": int(__import__("time").time()//300)*300 - d} for d in (600,300)],
         order_calc_margin=lambda *a: 10,
     ).items():
         monkeypatch.setattr(s, k, v, raising=False)

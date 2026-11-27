@@ -73,6 +73,12 @@ class TradingController:
 
     # ---------------- Status ----------------
 
+    def entry_observation(self):
+        """Read-only; a historical gate result can never authorize a request."""
+        with self._lock:
+            return {"paused": self._agent is None or bool(self._agent._paused),
+                    "last_gate": getattr(self._gate, "last_observation", None)}
+
     def status(self) -> ControllerStatus:
         with self._lock:
             try:
@@ -271,6 +277,15 @@ class TradingController:
                 and not cancel_attempt["unconfirmed"]
             )
 
+            account_flat = False
+            if flattened:
+                try:
+                    account_flat = (mt5_connector.is_connected() and
+                                    mt5_connector.get_all_orders() == [] and
+                                    mt5_connector.get_all_positions() == [] and
+                                    mt5_connector.is_connected())
+                except Exception:
+                    logger.exception("Could not verify account-wide emergency snapshot")
             unresolved_exposure = {
                 "positions_remaining": verification["positions_remaining"],
                 "pending_remaining": verification["pending_remaining"],
@@ -329,6 +344,8 @@ class TradingController:
                 "pending_remaining": verification["pending_remaining"],
                 "verification_query_ok": verification["query_ok"],
                 "flattened": flattened,
+                "procedure_started": True,
+                "account_verified_flat": account_flat,
                 "unresolved_exposure": unresolved_exposure,
             }
 

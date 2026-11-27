@@ -1,7 +1,8 @@
 """Telegram bot for notifications and remote control."""
 import asyncio
 import logging
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional, Callable, List
 from dataclasses import dataclass
 from enum import Enum
@@ -11,7 +12,8 @@ from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
     ContextTypes, MessageHandler, filters
 )
-from telegram.error import TelegramError
+from telegram.error import TelegramError, Conflict, InvalidToken, Forbidden, RetryAfter, NetworkError
+from src.telegram_polling import claim
 
 from src.config_loader import config
 from src.mt5_connector import mt5_connector
@@ -45,37 +47,97 @@ class TelegramBot:
         self._authorized_users = {self.chat_id}
         self._command_handlers: Dict[str, Callable] = {}
 
+        self._lifecycle = asyncio.Lock()
+        self._lease = self._poller = None
+        self._initialized = False
+        self._poll_state = "stopped" if self.bot_token else "disabled"
+        self._last_success = self._last_success_clock = None
+
+    def polling_health(self):
+        state = self._poll_state
+        if state == "polling" and (not self._poller or self._poller.done()
+                or time.monotonic() - self._last_success_clock > 45):
+            state = "unresponsive"
+        return {"state": state, "healthy": state == "polling",
+                "last_success_utc": self._last_success}
+
     async def initialize(self):
-        """Initialize the Telegram bot."""
-        if not self.bot_token:
-            logger.warning("Telegram bot token not configured")
-            return False
+        """Start the update consumer once. Initializing is not proof of a successful poll."""
+        async with self._lifecycle:
+            if self._application:
+                return self._poller is not None and not self._poller.done()
+            if not self.bot_token:
+                self._poll_state = "disabled"
+                return False
+            try:
+                self._lease = claim(config.live_state_directory.parent / "telegram-pollers", self.bot_token)
+                if self._lease is None:
+                    self._poll_state = "duplicate_local_owner"
+                    logger.error("Telegram polling blocked: another local process owns this bot token.")
+                    return False
+                self._last_success = self._last_success_clock = None
+                self._poll_state = "starting"
+                self._application = Application.builder().token(self.bot_token).updater(None).build()
+                self._bot = self._application.bot
+                self._register_handlers()
+                await self._application.initialize()
+                self._initialized = True
+                await self._application.start()
+                if app_logger.telegram_handler:
+                    app_logger.telegram_handler.set_bot(self._bot)
+                self._poller = asyncio.create_task(self._poll(), name="telegram-command-poll")
+                return True
+            except BaseException as exc:
+                self._poll_state = "initialization_failed"
+                await self._dispose()
+                if not isinstance(exc, Exception):
+                    raise
+                logger.error("Telegram polling initialization failed (%s)", type(exc).__name__)
+                return False
 
+    async def _poll(self):
+        offset = None
+        failures = 0
         try:
-            self._application = Application.builder().token(self.bot_token).build()
-            self._bot = self._application.bot
-
-            # Connect Telegram bot to the logging handler
-            if app_logger.telegram_handler:
-                app_logger.telegram_handler.set_bot(self._bot)
-            else:
-                logger.warning("Telegram logging handler not available")
-
-            # Register handlers
-            self._register_handlers()
-
-            # Start the bot
-            await self._application.initialize()
-            await self._application.start()
-            await self._application.updater.start_polling()
-
-            self._state = BotState.RUNNING
-            logger.info("Telegram bot started successfully")
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to initialize Telegram bot: {e}")
-            return False
+            while True:
+                try:
+                    updates = await self._bot.get_updates(offset=offset, timeout=10, read_timeout=5)
+                    for update in updates:
+                        await self._application.update_queue.put(update)
+                        offset = update.update_id + 1
+                    self._last_success_clock = time.monotonic()
+                    self._last_success = datetime.now(timezone.utc).isoformat()
+                    self._poll_state = "polling"
+                    self._state = BotState.RUNNING
+                    failures = 0
+                except Conflict:
+                    self._poll_state = "telegram_conflict"
+                    logger.error("Telegram getUpdates conflict: stop the other poller or review the configured webhook. Command polling stopped; no automatic takeover.")
+                    return
+                except (InvalidToken, Forbidden):
+                    self._poll_state = "access_refused"
+                    logger.error("Telegram refused access; command polling stopped.")
+                    return
+                except (NetworkError, RetryAfter) as exc:
+                    failures += 1
+                    self._poll_state = "retrying"
+                    self._state = BotState.STOPPED
+                    if failures >= 6:
+                        self._poll_state = "poll_failed"
+                        logger.error("Telegram polling stopped after six consecutive failures.")
+                        return
+                    delay = min(60, 2 ** failures)
+                    if isinstance(exc, RetryAfter):
+                        cooldown = exc.retry_after
+                        delay = max(delay, cooldown.total_seconds() if isinstance(cooldown, timedelta) else cooldown)
+                    await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._poll_state = "poll_failed"
+            logger.error("Telegram polling stopped (%s)", type(exc).__name__)
+        finally:
+            self._state = BotState.STOPPED
 
     def _register_handlers(self):
         """Register read-only commands and the single emergency trigger."""
@@ -85,22 +147,27 @@ class TelegramBot:
         self._application.add_handler(CommandHandler("positions", self._cmd_positions))
         self._application.add_handler(CommandHandler("history", self._cmd_history))
         self._application.add_handler(CommandHandler("performance", self._cmd_performance))
+        self._application.add_handler(CommandHandler("market", self._cmd_market))
+        self._application.add_handler(CommandHandler("risk", self._cmd_risk))
         self._application.add_handler(CommandHandler("kill", self._cmd_kill))
         self._application.add_handler(CommandHandler("help", self._cmd_help))
 
-    def _is_authorized(self, user_id: int) -> bool:
+    def _is_authorized(self, update: Update) -> bool:
         """Check if user is authorized."""
-        return user_id in self._authorized_users
+        user = getattr(update, "effective_user", None)
+        chat = getattr(update, "effective_chat", None)
+        return bool(user and chat and chat.type == "private" and chat.id == self.chat_id
+                    and user.id in self._authorized_users and not user.is_bot)
 
     async def _send_message(self, text: str, parse_mode: str = "HTML", reply_markup=None):
         """Send message to authorized chat."""
         if self._bot is None:
-            logger.warning(f"Telegram bot not initialized, cannot send message: {text[:100]}")
+            logger.debug("Telegram notification unavailable")
             return
         try:
             await self._bot.send_message(
                 chat_id=self.chat_id,
-                text=text,
+                text=app_logger.RedactingFormatter.scrub(text) + datetime.now(timezone.utc).strftime("\n%Y-%m-%d %H:%M:%S UTC"),
                 parse_mode=parse_mode,
                 reply_markup=reply_markup
             )
@@ -110,7 +177,7 @@ class TelegramBot:
     # --- Command Handlers ---
 
     async def _cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update.effective_user.id):
+        if not self._is_authorized(update):
             await update.message.reply_text("❌ Unauthorized")
             return
 
@@ -131,38 +198,51 @@ class TelegramBot:
         )
 
     async def _cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update.effective_user.id):
+        if not self._is_authorized(update):
             await update.message.reply_text("❌ Unauthorized")
             return
 
-        # Get MT5 connection status
-        mt5_connected = mt5_connector.is_connected()
-        account = mt5_connector.get_account_info()
-
-        text = f"📊 <b>System Status</b>\n\n"
         from src.trading_controller import trading_controller
-        controller_status = trading_controller.status()
-        text = f"📊 <b>System Status</b>\n\n"
-        text += f"Agent State: <b>{controller_status.state.upper()}</b>\n"
-        text += f"MT5 Connected: {'✅' if mt5_connected else '❌'}\n"
-        text += f"Kill Switch: {'🚨 ACTIVE' if controller_status.kill_switch else '✅ inactive'}\n"
-        text += f"MT5 Connected: {'✅' if mt5_connected else '❌'}\n"
-
+        controller = trading_controller.status()
+        observation = trading_controller.entry_observation()
+        gate = observation.get("last_gate") or {}
+        polling = self.polling_health()
+        account = mt5_connector.get_account_info() if controller.mt5_connected else None
+        lines = [
+            f"System status · {datetime.now(timezone.utc).isoformat()} UTC",
+            f"Agent: {controller.state} · Mode: {controller.mode}",
+            f"MT5 connected: {controller.mt5_connected}",
+            f"Kill switch: {'active' if controller.kill_switch else 'inactive'}",
+            f"Entries paused: {observation.get('paused')}",
+            f"Last entry check: {gate.get('reason') or 'unavailable'}",
+            f"Telegram polling: {polling['state']} · Last response UTC: {polling['last_success_utc'] or 'none'}",
+        ]
         if account:
-            text += f"Account: <code>{account.login}</code>\n"
-            text += f"Server: {account.server}\n"
-            text += f"Type: {'🎮 DEMO' if account.is_demo else '💰 REAL'}\n"
-            text += f"Balance: <b>${account.balance:,.2f}</b>\n"
-            text += f"Equity: <b>${account.equity:,.2f}</b>\n"
-            text += f"Free Margin: ${account.free_margin:,.2f}\n"
-            text += f"Margin Level: {account.margin_level:.1f}%\n"
-        else:
-            text += "Account: Not connected\n"
+            lines.extend([f"Server: {account.server} · Account type: {account.trade_mode}",
+                          f"Balance: {account.balance:,.2f} {account.currency}",
+                          f"Equity: {account.equity:,.2f} {account.currency}",
+                          f"Free margin: {account.free_margin:,.2f} {account.currency}"])
+        await update.message.reply_text(app_logger.RedactingFormatter.scrub("\n".join(lines))[:4000])
 
-        await update.message.reply_text(text, parse_mode="HTML")
+    async def _cmd_market(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Read the same quote and candle observations as the entry gate."""
+        if not self._is_authorized(update):
+            await update.message.reply_text("❌ Unauthorized")
+            return
+        from src.market_data import market_data
+        report = market_data.health_report()
+        lines = [
+            f"Market data · {report.get('checked_at_utc')} UTC",
+            f"Symbol: {report.get('symbol') or 'unknown'} · State: {report['state']}",
+            f"Bid: {report.get('bid')} · Ask: {report.get('ask')} · Spread: {report.get('spread')}",
+            f"Tick UTC: {report.get('tick_utc')} · Age (seconds): {report.get('age_seconds')}",
+            "Failed checks: " + (", ".join(report['reasons']) or "none"),
+        ]
+        lines.extend(f"{tf}: {facts['reason']}" for tf, facts in report["candles"].items() if not facts["ok"])
+        await update.message.reply_text(app_logger.RedactingFormatter.scrub("\n".join(lines))[:4000])
 
     async def _cmd_balance(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update.effective_user.id):
+        if not self._is_authorized(update):
             await update.message.reply_text("❌ Unauthorized")
             return
 
@@ -172,7 +252,6 @@ class TelegramBot:
             return
 
         text = f"💰 <b>Account Balance</b>\n\n"
-        text += f"Login: <code>{account.login}</code>\n"
         text += f"Currency: {account.currency}\n"
         text += f"Leverage: 1:{account.leverage}\n\n"
         text += f"Balance: <b>${account.balance:,.2f}</b>\n"
@@ -182,7 +261,7 @@ class TelegramBot:
         text += f"Margin Level: {account.margin_level:.2f}%\n\n"
 
         # Daily P/L
-        today_start = risk_manager._get_broker_day_start_utc()
+        today_start = risk_manager._get_risk_day_start_utc()
         if today_start is None:
             raise RuntimeError("Broker-day boundary unavailable.")
 
@@ -191,7 +270,8 @@ class TelegramBot:
         with db_manager.get_session() as session:
             trades = session.query(ClosedTrade).filter(
                 ClosedTrade.environment == env,
-                ClosedTrade.time_close >= today_start
+                ClosedTrade.time_close >= today_start,
+                ClosedTrade.time_close < today_start + timedelta(days=1)
             ).all()
 
         daily_pl = sum(t.net_profit for t in trades)
@@ -200,12 +280,15 @@ class TelegramBot:
         await update.message.reply_text(text, parse_mode="HTML")
 
     async def _cmd_positions(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update.effective_user.id):
+        if not self._is_authorized(update):
             await update.message.reply_text("❌ Unauthorized")
             return
 
         positions = mt5_connector.get_positions()
 
+        if positions is None:
+            await update.message.reply_text("Broker positions unavailable.")
+            return
         if not positions:
             await update.message.reply_text("📭 No open positions")
             return
@@ -225,12 +308,12 @@ class TelegramBot:
             text += f"  TP: {pos['tp']:.5f}\n"
             text += f"  {pnl_emoji} P/L: ${pos['profit']:+,.2f}\n"
             text += f"  Swap: ${pos['swap']:+,.2f}\n"
-            text += f"  Opened: {pos['time_open'].strftime('%Y-%m-%d %H:%M')}\n\n"
+            text += f"  Opened: {pos['time_open'].strftime('%Y-%m-%d %H:%M UTC')}\n\n"
 
         await update.message.reply_text(text, parse_mode="HTML")
 
     async def _cmd_history(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update.effective_user.id):
+        if not self._is_authorized(update):
             await update.message.reply_text("❌ Unauthorized")
             return
 
@@ -259,12 +342,12 @@ class TelegramBot:
             text += f"  R-Multiple: {trade.realized_r:+.2f}R\n"
             text += f"  Strategy: {trade.strategy}\n"
             text += f"  Exit: {trade.exit_reason}\n"
-            text += f"  Closed: {trade.time_close.strftime('%Y-%m-%d %H:%M')}\n\n"
+            text += f"  Closed: {trade.time_close.strftime('%Y-%m-%d %H:%M UTC')}\n\n"
 
         await update.message.reply_text(text, parse_mode="HTML")
 
     async def _cmd_performance(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update.effective_user.id):
+        if not self._is_authorized(update):
             await update.message.reply_text("❌ Unauthorized")
             return
 
@@ -307,6 +390,22 @@ class TelegramBot:
 
         await update.message.reply_text(text, parse_mode="HTML")
         
+    async def _cmd_risk(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._is_authorized(update):
+            await update.message.reply_text("❌ Unauthorized")
+            return
+        from src.trading_controller import trading_controller
+        observation = trading_controller.entry_observation()
+        gate = observation.get("last_gate") or {}
+        # Reading a status must not reserve risk or create an execution token.
+        kill = risk_manager.get_kill_switch_state_strict()
+        await update.message.reply_text(
+            f"UTC {datetime.now(timezone.utc).isoformat()}\n"
+            f"Kill switch: { {True: 'active', False: 'inactive'}.get(kill, 'unknown') }\n"
+            f"Entries paused: {observation.get('paused')}\n"
+            f"Last gate observation: {gate.get('reason') or 'unavailable'}"
+        )
+
     async def _cmd_kill(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE,
     ):
@@ -316,19 +415,19 @@ class TelegramBot:
         the database, requires no live agent, blocks all new entries,
         and never closes positions.
         """
-        if not self._is_authorized(update.effective_user.id):
+        if not self._is_authorized(update):
             await update.message.reply_text("❌ Unauthorized")
             return
 
         from src.risk_manager import risk_manager
         try:
-            risk_manager.set_kill_switch(
+            write = risk_manager.set_kill_switch(
                 True, reason="Telegram /kill",
             )
         except Exception as exc:
             logger.exception("Telegram /kill failed.")
             await update.message.reply_text(
-                f"❌ Kill switch write failed: {exc}\n\n"
+                "❌ Kill switch write failed.\n\n"
                 "No action taken. Use the dashboard or host terminal.",
             )
             return
@@ -338,7 +437,7 @@ class TelegramBot:
         except Exception:
             active = None
 
-        if active is True:
+        if active is True and write.ok and write.active:
             await update.message.reply_text(
                 "🚨 <b>KILL SWITCH ACTIVE</b>\n\n"
                 "• New entries blocked\n"
@@ -353,7 +452,7 @@ class TelegramBot:
             )
 
     async def _cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update.effective_user.id):
+        if not self._is_authorized(update):
             await update.message.reply_text("❌ Unauthorized")
             return
 
@@ -366,6 +465,8 @@ class TelegramBot:
             "/positions - Open positions\n"
             "/history - Recent trade history\n"
             "/performance - Performance statistics\n"
+            "/market - Quote health and completed-candle blockers\n"
+            "/risk - Kill switch and last entry gate observation\n"
             "/help - This help message\n\n"
             "<b>Emergency</b>\n"
             "/kill - Activate the durable kill switch. Blocks new "
@@ -389,25 +490,22 @@ class TelegramBot:
         await self.notify("MT5 Connected", "Successfully connected to XM MetaTrader 5.", "🔗")
 
     async def notify_demo_verified(self):
-        await self.notify("Demo Account Verified", "Account verified as DEMO. Trading enabled.", "✅")
+        await self.notify("Demo Account Verified", "Account verified as DEMO. Entry permission is evaluated separately.", "✅")
 
     async def notify_shutdown(self):
         await self.notify("Bot Shutdown", "XAU/USD SMC Trading Bot has been shut down.", "🛑")
 
     async def notify_new_trade(self, signal, result):
-        direction_emoji = "🟢" if signal.direction.value == "BUY" else "🔴"
-        text = (
-            f"{direction_emoji} <b>New {signal.direction.value} Trade</b>\n\n"
-            f"Symbol: {signal.symbol}\n"
-            f"Strategy: {signal.strategy.value}\n"
-            f"Entry: {signal.entry_price:.5f}\n"
-            f"SL: {signal.sl_price:.5f}\n"
-            f"TP: {signal.tp_price:.5f}\n"
-            f"Volume: {signal.lot_size} lots\n"
-            f"Risk: {signal.risk_percent}% (${result.position_size.risk_amount:.2f})\n"
-            f"R:R: 1:{signal.risk_reward:.2f}\n\n"
-            f"Ticket: <code>{result.order_result.ticket}</code>"
-        )
+        broker = result.order_result
+        status = "Pending order accepted" if result.pending else "Market order acknowledged"
+        observed = "No fill reported" if result.pending else (
+            f"Broker price: {broker.price}; broker volume: {broker.volume}"
+            if broker.price is not None and broker.volume is not None else "Fill details require reconciliation")
+        text = (f"<b>{status}</b>\n{signal.direction.value} {signal.symbol} · {signal.strategy.value}\n"
+                f"Planned entry: {signal.entry_price:.5f}  SL: {signal.sl_price:.5f}  TP: {signal.tp_price:.5f}\n"
+                f"Requested lots: {result.position_size.lot_size}\n{observed}\n"
+                f"Modeled stop risk: {result.position_size.risk_amount:.2f} in account currency\n"
+                f"Order ticket: <code>{broker.ticket}</code>")
         await self._send_message(text)
 
     async def notify_sl_hit(self, ticket: int, direction: str, price: float, pnl: float):
@@ -478,7 +576,7 @@ class TelegramBot:
         if not account:
             return
 
-        today_start = risk_manager._get_broker_day_start_utc()
+        today_start = risk_manager._get_risk_day_start_utc()
         if today_start is None:
             raise RuntimeError("Broker-day boundary unavailable.")
 
@@ -487,7 +585,8 @@ class TelegramBot:
         with db_manager.get_session() as session:
             trades = session.query(ClosedTrade).filter(
                 ClosedTrade.environment == env,
-                ClosedTrade.time_close >= today_start
+                ClosedTrade.time_close >= today_start,
+                ClosedTrade.time_close < today_start + timedelta(days=1)
             ).all()
 
         if not trades:
@@ -532,22 +631,38 @@ class TelegramBot:
         return self._state
 
     def is_running(self) -> bool:
-        return self._state == BotState.RUNNING
+        return self.polling_health()["healthy"]
 
     def is_paused(self) -> bool:
         return self._state == BotState.PAUSED
 
-    async def shutdown(self):
-        """Shutdown the bot."""
-        if self._application:
-            if self._application.updater and self._application.updater.running:
-                await self._application.updater.stop()
-            if self._application.running:
-                await self._application.stop()
-            await self._application.shutdown()
+    async def _dispose(self):
+        # Stop acquisition before draining queued updates. Retain the lease until
+        # cleanup completes; conflicts never trigger an automatic restart.
+        if self._poller:
+            self._poller.cancel()
+            await asyncio.gather(self._poller, return_exceptions=True)
+            self._poller = None
+        app = self._application
+        if app:
+            if app.running:
+                await app.stop()
+            if self._initialized:
+                await app.shutdown()
+            self._initialized = False
+            if app_logger.telegram_handler:
+                app_logger.telegram_handler.set_bot(None)
+        self._application = self._bot = None
+        if self._lease is not None:
+            self._lease.close()
+            self._lease = None
         self._state = BotState.STOPPED
-        logger.info("Telegram bot shut down")
+
+    async def shutdown(self):
+        async with self._lifecycle:
+            self._poll_state = "stopping"
+            await self._dispose()
+            self._poll_state = "stopped" if self.bot_token else "disabled"
 
 
-# Global telegram bot instance
 telegram_bot = TelegramBot()

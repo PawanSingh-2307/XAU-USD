@@ -122,6 +122,9 @@ def test_copying_an_expired_calendar_cannot_make_it_fresh(tmp_path):
     news.calendar_path = tmp_path / "calendar.json"
     news.calendar_path.write_text(json.dumps({"events": [{"timestamp":"2001-01-01T12:00:00Z",
         "currency":"USD", "impact":"high", "event":"Historical event"}]}))
+    import os, time
+    past = int(time.time()) - 2
+    os.utime(news.calendar_path, (past, past))
     with pytest.raises(ValueError, match="cover"):
         news._load_calendar_file()
 
@@ -136,5 +139,5 @@ def test_malformed_explicit_safety_cap_refuses_config(monkeypatch, section, key,
 
 def test_validator_fails_closed_without_broker_day(monkeypatch):
     from src.signal_validator import signal_validator, risk_manager
-    monkeypatch.setattr(risk_manager, "_get_broker_day_start_utc", lambda: None)
+    monkeypatch.setattr(risk_manager, "_get_risk_day_start_utc", lambda: None)
     assert not signal_validator._check_daily_trade_limit()

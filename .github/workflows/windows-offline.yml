@@ -1,0 +1,34 @@
+name: Windows offline acceptance
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+          architecture: x64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify shipped application
+        run: python tools/verify_release.py
+      - name: Windows offline tests and production build
+        shell: powershell
+        run: .\tools\windows_acceptance.ps1
+      - name: Check published ZIP
+        shell: pwsh
+        run: |
+          $zip = 'release/XAUUSD-Complete-Production-Candidate.zip'
+          $expected = ((Get-Content "$zip.sha256" -Raw) -split '\s+')[0]
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $expected) { throw 'Release checksum mismatch' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: complete-application
+          path: release/XAUUSD-Complete-Production-Candidate.zip

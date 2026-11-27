@@ -23,6 +23,7 @@ def _plan(
         symbol=symbol,
         status="WAITING",
         setup_state={
+            "structure_event": {"confirmation": "original"},
             "sweep": {"price": 2000., "side": "sell_side" if direction=="BUY" else "buy_side"},
             "fvg": {"bottom": 1998. if strategy=="liquidity_sweep_ob_fvg" or direction=="SELL" else 1995.,
                     "top": 2005. if direction=="SELL" else 2002.},
@@ -49,6 +50,7 @@ def analyzers(monkeypatch):
     bars.append(SimpleNamespace(open=1999., high=2011., low=1999., close=2010.))
     monkeypatch.setattr(smc_mod.market_data, "get_closed_candles", lambda *args: bars)
     ms = MagicMock(name="market_structure")
+    ms.event_identity.return_value = {"confirmation": "original"}
     ms.get_higher_tf_bias.return_value = "bullish"
     ms.get_structure_tf_bias.return_value = "bullish"
     ms.is_bos_bullish.return_value = False
@@ -406,3 +408,12 @@ def test_configured_frame_roles_are_used_and_cannot_reinterpret_old_plans(analyz
     analyzers.fvg.get_active_bullish_fvgs.return_value = [_zone(**plan.setup_state["fvg"])]
     assert analyzers.engine.reconfirm_plan(plan)[0]
     smc_strategy.liquidity.get_liquidity.assert_called_with("m5")
+
+def test_new_same_direction_event_cannot_replace_original(analyzers):
+    analyzers.ms.is_choch_bullish.return_value = True
+    plan = _plan(strategy="liquidity_sweep_choch")
+    assert analyzers.engine.reconfirm_plan(plan)[0]
+    analyzers.ms.event_identity.return_value = {"confirmation": "later"}
+    assert not analyzers.engine.reconfirm_plan(plan)[0]
+    del plan.setup_state["structure_event"]
+    assert not analyzers.engine.reconfirm_plan(plan)[0]

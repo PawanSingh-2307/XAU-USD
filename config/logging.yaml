@@ -5,10 +5,11 @@ formatters:
   standard:
     (): src.logger.RedactingFormatter
     format: "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
-    datefmt: "%Y-%m-%d %H:%M:%S"
+    datefmt: "%Y-%m-%d %H:%M:%S UTC"
   detailed:
+    (): src.logger.RedactingFormatter
     format: "%(asctime)s | %(levelname)-8s | %(name)s | %(funcName)s:%(lineno)d | %(message)s"
-    datefmt: "%Y-%m-%d %H:%M:%S"
+    datefmt: "%Y-%m-%d %H:%M:%S UTC"
   json:
     (): src.logger.JournalFormatter
 

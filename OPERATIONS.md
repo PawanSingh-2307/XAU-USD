@@ -57,7 +57,13 @@ Between environment setup and the probe, configure the expected dedicated DEMO l
    npm run build
    Pop-Location
    ```
-4. Create a private environment file only if absent: `if (!(Test-Path .env)) { Copy-Item .env.example .env }`. Set the dedicated demo login, password, exact server, full terminal path and a new random dashboard secret. Keep Telegram blank for initial acceptance. Keep TRADING_MODE=DEMO, LIVE_TRADING_ENABLED=false and safety.demo_only=true. Verify the broker's **actual symbol**, tick size/value, account currency, volume minimum/step, margin mode, trading hours and UTC rollover against settings.yaml. Leave tick_utc_offset_seconds at zero unless independently verified. Dashboard risk overrides record intent; only corresponding YAML changes and a restart change the active limits. Do not raise caps or clear a stop condition to pass a test.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b42c0e6e47f0d62bb4941625ee0ba2287f094b3b3371ccc7c0ce7d634748cc9e -->
+
+4. Create a private environment file only if absent: `if (!(Test-Path .env)) { Copy-Item .env.example .env }`. Set the dedicated demo login, password, exact server, full terminal path and a new random dashboard secret. Keep Telegram blank for initial acceptance. Keep TRADING_MODE=DEMO, LIVE_TRADING_ENABLED=false and safety.demo_only=true. Verify the broker's **actual symbol**, tick size/value, account currency, volume minimum/step, margin mode, trading hours and UTC rollover against settings.yaml. Keep data.timestamp_zones empty (UTC) unless the exact source and server have an independently validated historical clock rule. See FINAL-ACCEPTANCE.md. Dashboard risk overrides record intent; only corresponding YAML changes and a restart change the active limits. Do not raise caps or clear a stop condition to pass a test.
+
+<!-- /coderabbit-ai-generated:v1 -->
 5. Stop any prior agent before upgrading. Preserve its database, configuration, pending reservations and logs. Take a consistent SQLite backup after shutdown and retain it separately. Rehearse the migration on a copy; never replace an established account's journal with an empty release directory and then resume trading.
 
 ## Launch and stop
@@ -99,7 +105,13 @@ Record timestamp, release hash, Windows/Python/MT5 builds, account mode, symbol 
 | Ownership and management | Observe an owned BUY and SELL, including tightening and a permitted TP change. Compare actual deal and remaining volume at partial TP, break-even and trailing changes. Confirm unrelated positions/orders remain untouched. Use offline tests for deliberately invalid inputs. |
 | Pending transition | Observe pending placement, fill or cancellation and, if available, partial fill. Record order history including executed/remainder volume, linked deals and position identifiers. Reconcile before/after capacity; repeat across restart. A zero pending count alone is insufficient. |
 | Disconnect, crash and restart | In an isolated supervised DEMO session, interrupt connectivity and restart under operator control. Check no duplicate submissions, unresolved outcomes block entries, tracked broker volume and stop agree, and kill state survives. Test unavailable/locked/corrupt DB on a disposable offline copy. Never corrupt the active account's journal. |
-| Rollover and statistics | Compare baseline, daily P/L, trades, peak and account-wide exposure to terminal statements across the configured broker-day boundary, including a restart. Backtest the same data, config and broker specs twice; compare fill ledger, fees, drawdown and per-strategy decisions to a manual candle replay. |
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e7b95bb36f1fabbd276ecf5c7d633e2ea1d5879641df9a5b71312ac8388ebe4c -->
+
+| Rollover and statistics | Compare baseline, daily P/L, trades, peak and account-wide exposure to terminal statements across midnight UTC (and independently verify financing at the configured broker rollover), including a restart. Backtest the same data, config and broker specs twice; compare fill ledger, fees, drawdown and per-strategy decisions to a manual candle replay. |
+
+<!-- /coderabbit-ai-generated:v1 -->
 | Sign-off | Reconcile request → order → deal(s) → position → close, outstanding reservations and final snapshot. Independently review evidence, including omissions. Unsupported netting/hedging behavior, ambiguous ownership, missing history, or snapshot discrepancies mean **stop**. Leave entries blocked and use the terminal to supervise existing DEMO exposure. |
 
 If an outcome is uncertain, preserve the DB, logs, broker history and UTC timestamps. Do not resend, delete reservations, manufacture a rejection, or reset the kill switch to resume. Historical candidate matches without exact identifiers need human review. A normal exit, passing offline suite or successful dashboard health response is insufficient for unattended approval.

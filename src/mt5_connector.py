@@ -4,6 +4,10 @@ import os
 import math
 import threading
 from uuid import uuid4
+import hashlib
+from src.broker_grid import floor_volume, snap_price
+from src.quote_health import snapshot, tick_stamp, raw_fields
+from src.mt5_time import decode, query_time, record_time
 from src import mutation_audit, live_session
 import time
 from decimal import Decimal, ROUND_DOWN
@@ -119,6 +123,8 @@ class MT5Connector:
         self.state = ConnectionState.DISCONNECTED
         self._account_info: Optional[AccountInfo] = None
         self._symbol_info: Optional[SymbolInfo] = None
+        self._last_good_quote = None
+        self._last_received_tick = self._last_processed_tick = None
         self._symbol_name: Optional[str] = None
         self._last_error: Optional[str] = None
         self._reconnect_attempts = 0
@@ -175,43 +181,10 @@ class MT5Connector:
             and str(account.server) == expected_server
         )
 
-        if not attached_ok and config.trading.mode == "LIVE":
-            return self._connection_failure("Approved LIVE account is not already attached")
         if not attached_ok:
-        # Step 2: the terminal is on a different account. Attempt an
-        # explicit login using the credentials for the SELECTED mode.
-        # This is a fallback — not the primary path — so a stale
-        # terminal cannot silently route orders to the wrong account.
-            current_login = account.login if account else None
-            current_server = account.server if account else None
-            logger.warning(
-                "Terminal is on account %s/%s but configuration expects "
-                "%s/%s. Attempting explicit login...",
-                current_login,
-                current_server,
-                expected_login,
-                expected_server,
-            )
-
-            if not mt5.login(
-                login=expected_login,
-                password=self.mt5_config.password,
-                server=expected_server,
-                timeout=self.mt5_config.timeout,
-            ):
-                error = mt5.last_error()
-                return self._connection_failure(
-                    "MT5 explicit login failed. Check that "
-                    f"{expected_login}/{expected_server} is a valid account "
-                    "and that DEMO/LIVE credentials in .env are correct "
-                    f"and free of inline comments. Last error: {error}"
-                )
-
-            account = mt5.account_info()
-
-        if account is None:
             return self._connection_failure(
-                f"Could not read MT5 account: {mt5.last_error()}"
+                "Configured account is not attached. Stop and reconcile the previous account "
+                "before an operator selects the intended terminal account."
             )
 
         if not self._verify_account_identity(account):
@@ -226,8 +199,7 @@ class MT5Connector:
         self._last_error = None
 
         logger.info(
-            "MT5 authenticated | account=%s | server=%s | symbol=%s",
-            account.login,
+            "MT5 authenticated | server=%s | symbol=%s",
             account.server,
             self._symbol_name,
         )
@@ -241,8 +213,7 @@ class MT5Connector:
 
         if int(account.login) != expected_login:
             return self._connection_failure(
-                f"Connected login {account.login} does not match "
-                f"configured login {expected_login}"
+                "Connected login does not match configured login"
             )
 
         if str(account.server) != expected_server:
@@ -279,39 +250,19 @@ class MT5Connector:
 
         self._initialized = False
         self._account_info = None
+        self._last_good_quote = None
+        self._last_received_tick = self._last_processed_tick = None
         self._symbol_info = None
         self._symbol_name = None
 
         return False
 
     def login(self) -> bool:
-        """Explicitly authenticate using configured credentials.
-
-        Kept for backward compatibility. initialize() already performs
-        login, so this is only needed when a caller wants to force a
-        re-authentication on an already-initialized session.
-        """
-
-        if config.trading.mode != "DEMO":
+        """Compatibility check; never switch an attached broker account."""
+        if not self._initialized or config.trading.mode != "DEMO":
             return False
-        if not self._initialized:
-            logger.error("Cannot login: MT5 is not initialized")
-            return False
-
-        authorized = mt5.login(
-            login=int(self.mt5_config.login),
-            password=self.mt5_config.password,
-            server=self.mt5_config.server,
-            timeout=self.mt5_config.timeout,
-        )
-
-        if not authorized:
-            self._last_error = f"MT5 login failed: {mt5.last_error()}"
-            logger.error(self._last_error)
-            return False
-
-        self.state = ConnectionState.CONNECTED
-        return self.verify_connection()
+        account = mt5.account_info()
+        return bool(account and self._verify_account_identity(account) and self.verify_connection())
 
     def verify_connection(self) -> bool:
         """Verify account, permissions, and trading symbol."""
@@ -331,9 +282,8 @@ class MT5Connector:
         account = self._account_info
 
         logger.info(
-            "Account=%s | Server=%s | Currency=%s | "
+             "Server=%s | Currency=%s | "
             "Balance=%.2f | Equity=%.2f | Demo=%s | Trading=%s",
-            account.login,
             account.server,
             account.currency,
             account.balance,
@@ -626,6 +576,39 @@ class MT5Connector:
     # Market data
     # ---------------------------------------------------------
 
+    def quote_health(self):
+        """Read-only diagnostic. Never initialize a terminal to answer a health request."""
+        symbol = self._symbol_name
+        errors = []
+        def sample(name, *args):
+            if not self._initialized or mt5 is None:
+                return None
+            try:
+                return getattr(mt5, name)(*args)
+            except Exception:
+                errors.append(name)
+                return None
+        started = time.monotonic()
+        terminal = sample("terminal_info")
+        account = sample("account_info")
+        info = sample("symbol_info",symbol) if symbol else None
+        tick = sample("symbol_info_tick",symbol) if symbol else None
+        report = snapshot(symbol, tick, info, terminal, account, datetime.now(timezone.utc),
+                          config.data.timestamp_zones, config.data.max_tick_age_seconds, self._last_good_quote)
+        report["sample_elapsed_seconds"] = time.monotonic() - started
+        if tick is not None:
+            self._last_received_tick = {"received_at_utc": report["checked_at_utc"],
+                                        "symbol": symbol, "raw_tick": report["raw_tick"]}
+        report["last_received_tick"] = self._last_received_tick
+        report["last_processed_tick"] = self._last_processed_tick
+        if errors:
+            report["reasons"].append("UNKNOWN_MARKET_DATA_FAILURE")
+            report.update(ok=False,state=report["reasons"][0],failed_reads=errors,
+                          last_successful_quote_utc=self._last_good_quote)
+        if report["ok"]:
+            self._last_good_quote = report["tick_utc"]
+        return report
+
     def get_tick(self) -> Optional[Dict[str, Any]]:
         if not self._symbol_name:
             return None
@@ -636,14 +619,15 @@ class MT5Connector:
             logger.warning("Could not retrieve latest tick: %s", mt5.last_error())
             return None
 
+        self._last_received_tick = {"received_at_utc": datetime.now(timezone.utc).isoformat(),
+                                    "raw_tick": raw_fields(tick), "symbol": self._symbol_name}
+
         # Inferring a clock offset from this quote can make an hours-old
         # cached price appear current. Use independently configured time.
-        offset = config.data.tick_utc_offset_seconds
-        adjusted_epoch = int(tick.time - round(offset))
         try:
-            adjusted_msc = int(tick.time_msc - round(offset * 1000))
-        except (TypeError, ValueError, AttributeError):
-            adjusted_msc = adjusted_epoch * 1000
+            stamp = tick_stamp(tick, config.data.timestamp_zones)
+        except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+            return None
 
         return {
             "symbol": self._symbol_name,
@@ -651,8 +635,8 @@ class MT5Connector:
             "ask": tick.ask,
             "last": tick.last,
             "volume": tick.volume,
-            "time": datetime.fromtimestamp(adjusted_epoch, tz=timezone.utc),
-            "time_msc": adjusted_msc,
+            "time": stamp,
+            "time_msc": round(stamp.timestamp() * 1000),
             "flags": tick.flags,
             "spread": tick.ask - tick.bid,
         }
@@ -711,9 +695,7 @@ class MT5Connector:
         - Tick time missing or non-numeric -> False
         - Age exceeds threshold -> False
 
-        Clock skew where the broker timestamp is slightly in the
-        future is tolerated (negative age <= threshold counts as
-        fresh); a wildly-future timestamp returns False.
+        Future timestamps are rejected, including small positive clock errors.
         """
         return self.get_fresh_tick(max_age_seconds) is not None
 
@@ -726,13 +708,18 @@ class MT5Connector:
         pre-checks) MUST use this method, not get_tick().
         """
         tick = self.get_tick()
-        return tick if self.validate_tick(tick, max_age_seconds) else None
+        if not self.validate_tick(tick, max_age_seconds):
+            return None
+        self._last_processed_tick = {"processed_at_utc": datetime.now(timezone.utc).isoformat(),
+                                     "tick_utc": tick["time"].isoformat(), "symbol": self._symbol_name,
+                                     "bid": tick["bid"], "ask": tick["ask"]}
+        return tick
 
     def validate_tick(self, tick: Optional[Dict[str, Any]], max_age_seconds: Optional[float] = None) -> bool:
         """Check the exact quote the caller will consume, without a second read."""
         age = self._tick_age_seconds(tick)
         limit = self._get_max_tick_age_seconds() if max_age_seconds is None else max_age_seconds
-        if age is None or not math.isfinite(limit) or limit <= 0 or abs(age) > limit:
+        if age is None or not math.isfinite(limit) or limit <= 0 or not 0 <= age <= min(limit, 60):
             return False
         try:
             bid, ask = float(tick["bid"]), float(tick["ask"])
@@ -765,7 +752,7 @@ class MT5Connector:
     def _rates_to_dict(rates) -> List[Dict]:
         return [
             {
-                "time": datetime.fromtimestamp(rate[0], tz=timezone.utc),
+                "time": decode(rate[0], "rate", config.data.timestamp_zones),
                 "open": float(rate[1]),
                 "high": float(rate[2]),
                 "low": float(rate[3]),
@@ -798,7 +785,7 @@ class MT5Connector:
 
         if from_date is not None:
             rates = mt5.copy_rates_from(
-                self._symbol_name, mt5_tf, from_date, count
+                self._symbol_name, mt5_tf, query_time(from_date, "rate", config.data.timestamp_zones), count
             )
         else:
             rates = mt5.copy_rates_from_pos(
@@ -809,7 +796,11 @@ class MT5Connector:
             logger.error("Failed to get rates: %s", mt5.last_error())
             return None
 
-        return self._rates_to_dict(rates)
+        try:
+            return self._rates_to_dict(rates)
+        except (TypeError, ValueError, OverflowError, OSError):
+            logger.error("Unusable MT5 rates or ambiguous broker clock")
+            return None
 
     def get_rates_range(
         self,
@@ -833,15 +824,19 @@ class MT5Connector:
         rates = mt5.copy_rates_range(
             self._symbol_name,
             mt5_tf,
-            from_date,
-            to_date,
+            query_time(from_date, "rate", config.data.timestamp_zones),
+            query_time(to_date, "rate", config.data.timestamp_zones),
         )
 
         if rates is None:
             logger.error("Failed to get rates range: %s", mt5.last_error())
             return None
 
-        return self._rates_to_dict(rates)
+        try:
+            return self._rates_to_dict(rates)
+        except (TypeError, ValueError, OverflowError, OSError):
+            logger.error("Unusable MT5 rates or ambiguous broker clock")
+            return None
 
     # ---------------------------------------------------------
     # Position and order queries
@@ -891,11 +886,9 @@ class MT5Connector:
                 "profit": pos.profit,
                 "commission": getattr(pos, "commission", 0.0),
                 "comment": pos.comment,
-                "time_open": datetime.fromtimestamp(
-                    pos.time, tz=timezone.utc
-                ),
+                "time_open": record_time(pos, "time", "position", config.data.timestamp_zones),
                 "time_update": (
-                    datetime.fromtimestamp(pos.time_update, tz=timezone.utc)
+                    record_time(pos, "time_update", "position", config.data.timestamp_zones)
                     if getattr(pos, "time_update", 0)
                     else None
                 ),
@@ -933,13 +926,9 @@ class MT5Connector:
                 "sl": order.sl,
                 "tp": order.tp,
                 "comment": order.comment,
-                "time_setup": datetime.fromtimestamp(
-                    order.time_setup, tz=timezone.utc
-                ),
+                "time_setup": record_time(order, "time_setup", "order", config.data.timestamp_zones),
                 "time_expiration": (
-                    datetime.fromtimestamp(
-                        order.time_expiration, tz=timezone.utc
-                    )
+                    decode(order.time_expiration, "order", config.data.timestamp_zones)
                     if order.time_expiration
                     else None
                 ),
@@ -1001,13 +990,9 @@ class MT5Connector:
                         getattr(pos, "commission", 0.0) or 0.0
                     ),
                     "comment": pos.comment,
-                    "time_open": datetime.fromtimestamp(
-                        pos.time, tz=timezone.utc
-                    ),
+                    "time_open": record_time(pos, "time", "position", config.data.timestamp_zones),
                     "time_update": (
-                        datetime.fromtimestamp(
-                            pos.time_update, tz=timezone.utc
-                        )
+                        record_time(pos, "time_update", "position", config.data.timestamp_zones)
                         if getattr(pos, "time_update", 0)
                         else None
                     ),
@@ -1056,13 +1041,9 @@ class MT5Connector:
                     "sl": float(order.sl),
                     "tp": float(order.tp),
                     "comment": order.comment,
-                    "time_setup": datetime.fromtimestamp(
-                        order.time_setup, tz=timezone.utc
-                    ),
+                    "time_setup": record_time(order, "time_setup", "order", config.data.timestamp_zones),
                     "time_expiration": (
-                        datetime.fromtimestamp(
-                            order.time_expiration, tz=timezone.utc
-                        )
+                        decode(order.time_expiration, "order", config.data.timestamp_zones)
                         if order.time_expiration
                         else None
                     ),
@@ -1121,16 +1102,16 @@ class MT5Connector:
 
         try:
             tick_size = float(info.trade_tick_size)
-            tick_value = float(info.trade_tick_value)
+            tick_value = float(info.trade_tick_value_loss)  # adverse tick in deposit currency
             point = float(info.point)
             contract_size = float(info.trade_contract_size)
-        except (TypeError, ValueError):
+        except (AttributeError, TypeError, ValueError):
             logger.error(
                 "Symbol spec for %s has non-numeric fields.", symbol
             )
             return None
 
-        if tick_size <= 0 or tick_value <= 0:
+        if not all(math.isfinite(v) and v > 0 for v in (tick_size,tick_value,point,contract_size)):
             logger.error(
                 "Symbol spec for %s has invalid tick size/value "
                 "(tick_size=%s, tick_value=%s).",
@@ -1159,7 +1140,13 @@ class MT5Connector:
         if to_date is None:
             to_date = datetime.now(timezone.utc)
 
-        deals = mt5.history_deals_get(from_date, to_date)
+        try:
+            zones = config.data.timestamp_zones
+            deals = mt5.history_deals_get(query_time(from_date, "deal", zones),
+                                          query_time(to_date, "deal", zones))
+        except (ValueError, TypeError, OSError, KeyError, OverflowError):
+            logger.error("Cannot establish UTC deal history boundaries")
+            return None
 
         if deals is None:
             logger.error(
@@ -1172,6 +1159,12 @@ class MT5Connector:
         for deal in deals:
             if deal.magic != self.trading_config.magic_number:
                 continue
+
+            try:
+                stamp = record_time(deal, "time", "deal", zones)
+            except (AttributeError, TypeError, ValueError, KeyError, OverflowError, OSError):
+                logger.error("Untrusted deal clock; history unavailable")
+                return None
 
             result.append({
                 "ticket": deal.ticket,
@@ -1188,9 +1181,7 @@ class MT5Connector:
                 "swap": deal.swap,
                 "profit": deal.profit,
                 "comment": deal.comment,
-                "time": datetime.fromtimestamp(
-                    deal.time, tz=timezone.utc
-                ),
+                "time": stamp,
             })
 
         return result
@@ -1235,8 +1226,8 @@ class MT5Connector:
                     and 0 < order.volume_current == order.volume_initial)
             if not unfilled:
                 return False
-            start = datetime.fromtimestamp(order.time_setup, tz=timezone.utc)
-            deals = mt5.history_deals_get(start, datetime.now(timezone.utc) + timedelta(minutes=1))
+            start = record_time(order, "time_setup", "order", config.data.timestamp_zones)
+            deals = mt5.history_deals_get(query_time(start, "deal", config.data.timestamp_zones), query_time(datetime.now(timezone.utc) + timedelta(minutes=1), "deal", config.data.timestamp_zones))
             return deals is not None and not any(int(d.order) == ticket for d in deals)
         except Exception:
             logger.exception("Order history unavailable for ticket %s", ticket)
@@ -1285,8 +1276,11 @@ class MT5Connector:
         if not self._initialized:
             return "MT5 is not initialized"
 
-        if mt5.terminal_info() is None:
-            return "MT5 terminal is not running"
+        terminal = mt5.terminal_info()
+        if terminal is None or not getattr(terminal, "connected", False):
+            return "MT5 terminal is disconnected"
+        if not getattr(terminal, "trade_allowed", False) or getattr(terminal, "tradeapi_disabled", True):
+            return "Terminal AlgoTrading or external API trading permission is disabled"
 
         if not self.update_account_info():
             return "Could not refresh MT5 account information"
@@ -1297,8 +1291,7 @@ class MT5Connector:
 
         if int(account.login) != expected_login:
             return (
-                f"Account mismatch: connected login {account.login} "
-                f"does not match configured login {expected_login}"
+                "Account mismatch: connected login differs from configured login"
             )
 
         if str(account.server) != expected_server:
@@ -1474,8 +1467,7 @@ class MT5Connector:
 
         if actual_login != expected_login:
             return (
-                f"Account mismatch on safety operation: connected "
-                f"login {actual_login} != configured {expected_login}."
+                "Account mismatch on safety operation."
             )
 
         if actual_server != expected_server:
@@ -1584,7 +1576,7 @@ class MT5Connector:
 
         if int(account.login) not in allowed_set:
             return (
-                f"Account {account.login} is not in "
+                 "Account is not in "
                 "LIVE_ALLOWED_ACCOUNT."
             )
 
@@ -1688,32 +1680,10 @@ class MT5Connector:
             return None
 
         try:
-            requested = Decimal(str(volume))
-            minimum = Decimal(str(info.volume_min))
-            maximum = Decimal(str(info.volume_max))
-            step = Decimal(str(info.volume_step))
-
-            if requested <= 0 or step <= 0:
+            if volume > info.volume_max:
                 return None
-
-            if requested < minimum or requested > maximum:
-                return None
-
-            steps = ((requested - minimum) / step).to_integral_value(
-                rounding=ROUND_DOWN
-            )
-
-            normalized = minimum + steps * step
-
-            if normalized < minimum or normalized > maximum:
-                return None
-
-            precision = max(0, -step.as_tuple().exponent)
-            normalized = normalized.quantize(
-                Decimal("1").scaleb(-precision)
-            )
-
-            return float(normalized)
+            normalized = floor_volume(volume, info.volume_min, info.volume_max, info.volume_step)
+            return float(normalized) if normalized is not None else None
 
         except Exception as exc:
             logger.error("Volume normalization failed: %s", exc)
@@ -2025,6 +1995,33 @@ class MT5Connector:
 
         payload.pop("fingerprint", None)
         if is_opening_action:
+            info = self._get_raw_symbol_info(symbol)
+            try:
+                tick_size = info.trade_tick_size
+                for field in ("price", "sl", "tp", "stoplimit"):
+                    if field in payload and (payload[field] <= 0 or snap_price(payload[field],tick_size,up=False) != payload[field]):
+                        return OrderResult(False, error_message="Opening price outside broker tick grid")
+                if floor_volume(payload["volume"], info.volume_min, info.volume_max, info.volume_step) != Decimal(str(payload["volume"])):
+                    return OrderResult(False,error_message="Opening volume outside broker grid")
+                if action == mt5.TRADE_ACTION_PENDING:
+                    quote = self.get_fresh_tick()
+                    if quote is None:
+                        return OrderResult(False,error_message="Fresh pending-order quote unavailable")
+                    if payload["type"] in (mt5.ORDER_TYPE_BUY_STOP_LIMIT, mt5.ORDER_TYPE_SELL_STOP_LIMIT):
+                        return OrderResult(False,error_message="Stop-limit requires independent trigger and execution risk; unsupported")
+                    entry_price = payload["price"]
+                    buy = payload["type"] in (mt5.ORDER_TYPE_BUY_LIMIT, mt5.ORDER_TYPE_BUY_STOP)
+                    limit_order = payload["type"] in (mt5.ORDER_TYPE_BUY_LIMIT, mt5.ORDER_TYPE_SELL_LIMIT)
+                    sign = 1 if buy else -1
+                    opposite = quote["ask"] if buy else quote["bid"]
+                    distances = [(opposite-entry_price) * sign * (1 if limit_order else -1),
+                                 (entry_price-payload["sl"])*sign, (payload["tp"]-entry_price)*sign]
+                    spacing = info.trade_stops_level * info.point
+                    if not math.isfinite(spacing) or spacing < 0 or min(distances) <= 0 or min(distances) + 1e-12 < spacing:
+                        return OrderResult(False,error_message="Pending order invalid against current quote or broker stop distance")
+            except (ArithmeticError, KeyError, ValueError, TypeError, AttributeError):
+                return OrderResult(False,error_message="Invalid broker order grid or contract")
+
             # Ask the terminal to validate the native payload (including
             # volume, margin and stops) before consuming the durable claim.
             try:
@@ -2043,15 +2040,16 @@ class MT5Connector:
                 # Market orders may fill within the approved deviation. Use the
                 # original adverse sizing limit; pending orders use their specified price.
                 entry = float(request["sizing_price"] if action == mt5.TRADE_ACTION_DEAL else payload["price"])
-                if config.trading.mode == "LIVE":
-                    tick = self.get_fresh_tick()
-                    pip = self.pip_size_for(self.get_symbol_info())
-                    free = self._account_info.free_margin
-                    margin = mt5.order_calc_margin(side, symbol, payload["volume"], entry)
-                    if (not tick or not (0 < pip < math.inf) or
-                            not (0 <= tick["ask"]-tick["bid"] <= config.trade_management.max_spread_pips * pip)
-                            or margin is None or not (0 < margin <= free < math.inf)):
-                        return OrderResult(False, error_message="Final LIVE spread, margin or quote unavailable or outside limits")
+                margin_floor = config.portfolio_policy.get("min_free_margin_percent")
+                tick = self.get_fresh_tick()
+                pip = self.pip_size_for(self.get_symbol_info())
+                free = self._account_info.free_margin
+                margin = mt5.order_calc_margin(side, symbol, payload["volume"], entry)
+                if (not tick or not (0 < pip < math.inf) or
+                        not (0 <= tick["ask"]-tick["bid"] <= config.trade_management.max_spread_pips * pip)
+                        or margin is None or not (0 < margin <= free < math.inf)
+                        or not free - margin >= self._account_info.equity * (margin_floor or 0) / 100):
+                    return OrderResult(False, error_message="Final spread, margin or quote unavailable or outside limits")
                 estimate = mt5.order_calc_profit(side, symbol, payload["volume"], entry, payload["sl"])
                 if estimate is None or not math.isfinite(estimate) or estimate >= 0:
                     return OrderResult(False, error_message="Terminal could not verify monetary risk at stop.")
@@ -2081,7 +2079,7 @@ class MT5Connector:
         # of this independent forensic journal. SQLite remains authoritative.
         facts = {k: payload[k] for k in ("action", "position", "order", "symbol", "type", "volume",
                                         "price", "sl", "tp", "deviation", "magic") if k in payload}
-        intent = {"mode": config.trading.mode, "request_id": request_id, "operation": classification, "request": facts}
+        intent = {"account": hashlib.sha256(f"{self.mt5_config.server}:{self.mt5_config.login}".encode()).hexdigest(), "mode": config.trading.mode, "request_id": request_id, "operation": classification, "request": facts}
         try:
             mutation_audit.append_event(correlation, "intent", intent)
         except (OSError, TypeError, ValueError):
@@ -2090,19 +2088,25 @@ class MT5Connector:
                 return OrderResult(False, error_message="Cannot persist broker audit intent.")
             # A disk failure must not disable otherwise verified emergency reductions.
         try:
-            if config.trading.mode == "LIVE":
+            if is_opening_action or config.trading.mode == "LIVE":
                 # Revoke serializes with the final dispatch. It cannot retract an
                 # already submitted request; that outcome must be reconciled.
                 with live_session.mutation_lock:
                     last = self._trading_precheck() if is_opening_action else self._safety_precheck(position=bool(payload.get("position")))
                     if not last and is_opening_action:
-                        last = self._assert_live_opening_authorized(request_id=request_id)
+                        from src.risk_manager import risk_manager
+                        if risk_manager.get_kill_switch_state_strict() is not False:
+                            last = "Kill switch active or unavailable before dispatch"
+                        else:
+                            last = self._assert_reconciliation_clear(request_id=request_id)
+                        if not last and config.trading.mode == "LIVE":
+                            last = self._assert_live_opening_authorized(request_id=request_id)
                     if not last and is_opening_action:
                         # SQLite/audit I/O may have taken long enough to stale the preflight.
                         tick = self.get_fresh_tick()
                         pip = self.pip_size_for(self.get_symbol_info())
                         if not tick or not (0 < pip < math.inf and 0 <= tick["ask"] - tick["bid"] <= config.trade_management.max_spread_pips * pip):
-                            last = "Quote is stale or spread changed before LIVE dispatch"
+                            last = "Quote is stale or spread changed before dispatch"
                         elif action == mt5.TRADE_ACTION_DEAL and (
                             tick["ask"] > entry if side == mt5.ORDER_TYPE_BUY else tick["bid"] < entry
                         ):
@@ -2111,6 +2115,7 @@ class MT5Connector:
                             margin = mt5.order_calc_margin(side, symbol, payload["volume"], entry)
                             loss = mt5.order_calc_profit(side, symbol, payload["volume"], entry, payload["sl"])
                             if (margin is None or not 0 < margin <= self._account_info.free_margin < math.inf
+                                    or not self._account_info.free_margin - margin >= self._account_info.equity * (margin_floor or 0) / 100
                                     or loss is None or not 0 < -loss <= broker_loss):
                                 last = "Terminal margin or monetary risk changed before dispatch"
                     if not last and classification == "protect":
@@ -2119,13 +2124,15 @@ class MT5Connector:
                             last = refusal.error_message
                     if not last and classification == "reduce":
                         if payload.get("position") and self._classify_operation(payload) != "reduce":
-                            last = "Owned position changed before LIVE dispatch"
+                            last = "Owned position changed before dispatch"
                         elif action == mt5.TRADE_ACTION_REMOVE:
                             cancel = self._owned_cancel_request(payload["order"])
                             if isinstance(cancel, OrderResult):
                                 last = cancel.error_message
+                    if is_opening_action and config.trading.mode == "LIVE" and not live_session.armed():
+                        last = "LIVE approval expired before dispatch"
                     if last:
-                        mutation_audit.append_event(correlation,"blocked",{"mode":"LIVE"})
+                        mutation_audit.append_event(correlation,"blocked",{"mode":config.trading.mode})
                         return OrderResult(False,error_message=last)
                     result = mt5.order_send(payload)
             else:
@@ -2166,6 +2173,9 @@ class MT5Connector:
         if action == mt5.TRADE_ACTION_PENDING:
             accepted_codes.add(mt5.TRADE_RETCODE_PLACED)
 
+        if type(getattr(result, "retcode", None)) is not int:
+            return OrderResult(False, uncertain=True, error_message="Broker response missing a valid result code")
+        comment = getattr(result, "comment", "")
         success = result.retcode in accepted_codes
         # A new/unknown broker code is not evidence that no trade occurred.
         uncertain = not success and result.retcode not in self._DEFINITE_REJECTIONS
@@ -2175,13 +2185,13 @@ class MT5Connector:
                 logger.warning(
                     "MT5 request outcome UNCERTAIN | retcode=%s | comment=%s",
                     result.retcode,
-                    result.comment,
+                    comment,
                 )
             else:
                 logger.error(
                     "MT5 request rejected | retcode=%s | comment=%s",
                     result.retcode,
-                    result.comment,
+                    comment,
                 )
 
             return OrderResult(
@@ -2191,9 +2201,9 @@ class MT5Connector:
                 volume=getattr(result, "volume", None),
                 price=getattr(result, "price", None),
                 error_code=result.retcode,
-                error_message=result.comment,
+                error_message=comment,
                 retcode=result.retcode,
-                comment=result.comment,
+                comment=comment,
                 deal_id=getattr(result, "deal", None),
                 uncertain=uncertain,
             )
@@ -2215,7 +2225,7 @@ class MT5Connector:
             volume=getattr(result, "volume", None),
             price=getattr(result, "price", None),
             retcode=result.retcode,
-            comment=result.comment,
+            comment=comment,
             deal_id=getattr(result, "deal", None),
         )
 
@@ -2284,17 +2294,22 @@ class MT5Connector:
                 ),
             )
 
-        digits = info.digits
         point = info.point
         stops_distance = info.trade_stops_level * point
         freeze_distance = info.trade_freeze_level * point
 
         is_buy = position.type == mt5.POSITION_TYPE_BUY
 
-        new_sl = position.sl if sl is None else round(float(sl), digits)
-        new_tp = position.tp if tp is None else round(float(tp), digits)
+        tick_size = getattr(info, "trade_tick_size", None)
+        if not isinstance(tick_size, (int, float)) or not math.isfinite(tick_size) or tick_size <= 0:
+            return None, OrderResult(False, error_message="Cannot establish protective price tick size")
+        new_sl = position.sl if sl is None else snap_price(sl, tick_size, up=is_buy)
+        new_tp = position.tp if tp is None else snap_price(tp, tick_size, up=not is_buy)
         if not all(math.isfinite(v) and v >= 0 for v in (new_sl, new_tp)):
             return None, OrderResult(success=False, error_message="Invalid SL/TP price")
+        if config.trading.mode == "LIVE" and not live_session.armed():
+            if new_tp != position.tp or new_sl == position.sl or not new_sl:
+                return None, OrderResult(False, error_message="Expired entry authority permits only a tighter SL with unchanged TP")
         if position.sl > 0 and new_sl == 0:
             return None, OrderResult(success=False, error_message="Cannot remove protective stop")
         # N-H03: refuse SL modifications that loosen the stop. Matches
@@ -2462,22 +2477,8 @@ class MT5Connector:
                 ),
             )
 
-        if remaining > 0:
-            step = Decimal(str(info.volume_step))
-            steps = (remaining / step).to_integral_value(
-                rounding=ROUND_DOWN
-            )
-
-            valid_remaining = steps * step
-
-            if abs(valid_remaining - remaining) > Decimal("0.00000001"):
-                return OrderResult(
-                    success=False,
-                    error_message=(
-                        "Remaining position volume would violate "
-                        "broker volume step"
-                    ),
-                )
+        if remaining > 0 and floor_volume(remaining, minimum, info.volume_max, info.volume_step) != remaining:
+            return OrderResult(False, error_message="Remaining position volume would violate broker volume step")
 
         close_type = (
             mt5.ORDER_TYPE_SELL
@@ -2578,9 +2579,7 @@ class MT5Connector:
 
         if int(account.login) != int(self.mt5_config.login):
             logger.error(
-                "Connected account %s != configured login %s",
-                account.login,
-                self.mt5_config.login,
+                "Connected account differs from configured login",
             )
             return False
 
@@ -2605,7 +2604,7 @@ class MT5Connector:
 
         self.shutdown()
 
-        for attempt in range(self.mt5_config.retry_attempts):
+        for attempt in range(max(0, min(5, self.mt5_config.retry_attempts))):
             self._reconnect_attempts = attempt + 1
 
             logger.info(
@@ -2614,7 +2613,7 @@ class MT5Connector:
                 self.mt5_config.retry_attempts,
             )
 
-            time.sleep(self.mt5_config.retry_delay)
+            time.sleep(min(30, max(1, self.mt5_config.retry_delay) * 2**attempt))
 
             if self.initialize():
                 logger.info("MT5 reconnection successful")
@@ -2633,6 +2632,8 @@ class MT5Connector:
 
         self._initialized = False
         self._account_info = None
+        self._last_good_quote = None
+        self._last_received_tick = self._last_processed_tick = None
         self._symbol_info = None
         self._symbol_name = None
         self.state = ConnectionState.DISCONNECTED

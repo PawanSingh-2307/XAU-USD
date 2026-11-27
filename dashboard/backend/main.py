@@ -43,7 +43,7 @@ from src.trading_controller import trading_controller
 from src.dashboard_auth import require_auth, check_websocket_allowed, LOOPBACK_HOSTS
 from src.database_manager import (
     db_manager, ClosedTrade, AccountSnapshot, OpenPosition,
-    BacktestReport, BacktestConfig, TradePlan, AppSettings, OrderRequest, RiskReservation,
+    HealthEvent, BacktestReport, BacktestConfig, TradePlan, AppSettings, OrderRequest, RiskReservation,
 )
 from src.backtesting.engine import run_backtest_async
 from src.backtesting.reports import (
@@ -101,6 +101,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        replay_jobs.shutdown_worker()
         updates.cancel()
         with suppress(asyncio.CancelledError):
             await updates
@@ -340,7 +341,11 @@ def _current_account():
     if not mt5_connector.is_connected() or not mt5_connector.update_account_info():
         return None
     account = mt5_connector.get_account_info()
-    if (not account or account.is_demo is not True or account.login != config.mt5.login
+    mode = config.trading.mode
+    if (not account or mode not in {"DEMO", "LIVE"}
+            or account.is_demo != (mode == "DEMO")
+            or account.trade_mode != ("DEMO" if mode == "DEMO" else "REAL")
+            or account.login != config.mt5.login
             or account.server != config.mt5.server):
         return None
     return account
@@ -404,7 +409,7 @@ async def get_status():
         "mt5_connected": bool(account) and controller_status.mt5_connected,
         "account": (
             {
-                "login": account.login,
+                "login": None,  # Do not export the broker account identifier.
                 "server": account.server,
                 "margin_mode": getattr(account,"margin_mode",None),
                 "is_demo": account.is_demo,
@@ -421,7 +426,12 @@ async def get_status():
             "symbol": mt5_connector.get_symbol_name(),
             "last_update": (market_data.get_current_tick() or {}).get("time"),
         },
-        "trading_paused": controller_status.state == "paused",
+        "trading_paused": trading_controller.entry_observation()["paused"],
+        "last_gate": trading_controller.entry_observation()["last_gate"],
+        "quote_health": market_data.health_report(),
+        "telegram_polling": telegram_bot.polling_health(),
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "active_strategies": config.smc.strategies,
         "active_plans": active_plans,
     }
 
@@ -440,7 +450,7 @@ async def get_account():
     if not account:
         raise HTTPException(status_code=503, detail="Account not connected")
 
-    today_start = risk_manager._get_broker_day_start_utc()
+    today_start = risk_manager._get_risk_day_start_utc()
     if today_start is None:
         raise HTTPException(status_code=503, detail="Broker-day boundary unavailable.")
     env = config.trading.mode.lower()
@@ -450,6 +460,7 @@ async def get_account():
             .filter(
                 ClosedTrade.environment == env,
                 ClosedTrade.time_close >= today_start,
+                ClosedTrade.time_close < today_start + timedelta(days=1),
             )
             .all()
         )
@@ -459,9 +470,9 @@ async def get_account():
         raise HTTPException(status_code=503, detail="Position query unavailable")
 
     return {
-        "login": account.login,
+        "login": None,  # Do not export the broker account identifier.
         "server": account.server,
-        "name": account.name,
+        # Personal account names are not part of monitoring telemetry.
         "company": account.company,
         "currency": account.currency,
         "leverage": account.leverage,
@@ -535,8 +546,26 @@ async def get_market():
     }
 
 
+@app.get("/api/monitor/activity", dependencies=[Depends(require_auth)])
+def monitor_activity():
+    env = config.trading.mode.lower()
+    account = _current_account()
+    orders = mt5_connector.get_orders() if account else None
+    with db_manager.get_session() as session:
+        plans = session.query(TradePlan).filter_by(environment=env).order_by(TradePlan.id.desc()).limit(50)
+        recent_health = [{"at": h.timestamp.isoformat()+"Z", "paused": h.paused, "reason": h.reason}
+                         for h in session.query(HealthEvent).filter_by(environment=env).order_by(HealthEvent.id.desc()).limit(25)]
+        signals = [{"id": p.id, "at": p.timestamp.isoformat(), "strategy": p.strategy,
+                    "direction": p.direction, "status": p.status} for p in plans]
+    return {"pending": None if orders is None else [
+                {key: row.get(key) for key in ("ticket","symbol","type","volume","price_open","sl","tp")}
+                for row in orders], "signals": signals, "health_events": recent_health}
+
+
 @app.get("/api/positions", dependencies=[Depends(require_auth)])
 async def get_positions():
+    if not _current_account():
+        raise HTTPException(503, "Current broker account is not verified")
     positions = mt5_connector.get_positions()
     if positions is None:
         raise HTTPException(status_code=503, detail="Broker positions unavailable.")
@@ -636,7 +665,7 @@ async def get_performance():
     from collections import defaultdict
     monthly = defaultdict(float)
     for trade in trades:
-        monthly[(trade.time_close - timedelta(hours=config.risk.broker_day_rollover_hour_utc)).strftime("%Y-%m")] += trade.net_profit
+        monthly[trade.time_close.strftime("%Y-%m")] += trade.net_profit
     peak = None
     dd = pct = None
     for sample in equity_curve:
@@ -672,7 +701,9 @@ async def get_performance():
     }
 
 
-REPLAYS = Path("data/historical/reports")
+from dashboard.backend import replay_jobs
+app.include_router(replay_jobs.router)
+REPLAYS = replay_jobs.HISTORY / "reports"
 _REPLAY_FILES = {"report.json":"application/json","ledger.csv":"text/csv","summary.csv":"text/csv"}
 
 
@@ -695,12 +726,13 @@ def replay_list():
 @app.get("/api/replays/{name}/{filename}", dependencies=[Depends(require_auth)])
 def replay_export(name: str, filename: str):
     folder = _replay_folder(name)
-    if not folder or filename not in _REPLAY_FILES:
+    media_type = {**_REPLAY_FILES, "summary.pdf":"application/pdf"}.get(filename)
+    if not folder or not media_type:
         raise HTTPException(404, "Report not found")
     path=folder/filename
     if not path.is_file() or path.is_symlink():
         raise HTTPException(404, "Report not available")
-    return FileResponse(path,filename=name+"-"+filename,media_type=_REPLAY_FILES[filename])
+    return FileResponse(path,filename=name+"-"+filename,media_type=media_type)
 
 
 @app.get("/api/backtests", dependencies=[Depends(require_auth)])
@@ -729,13 +761,13 @@ async def run_backtest(request: BacktestRequest):
             detail="Invalid date format. Use ISO format.",
         )
 
-    if (start_date.utcoffset() is None) != (end_date.utcoffset() is None) or end_date <= start_date:
-        raise HTTPException(status_code=400, detail="Backtest requires an ordered range in one time convention.")
+    if start_date.utcoffset() is None or end_date.utcoffset() is None or end_date <= start_date:
+        raise HTTPException(status_code=400, detail="Backtest requires ordered timestamps with explicit UTC offsets.")
 
     bt_config = BacktestConfig(
         name=request.name,
-        start_date=start_date,
-        end_date=end_date,
+        start_date=start_date.astimezone(timezone.utc),
+        end_date=end_date.astimezone(timezone.utc),
         initial_balance=request.initial_balance,
         risk_percent=request.risk_percent,
         min_risk_reward=request.min_risk_reward,
@@ -755,7 +787,7 @@ async def run_backtest(request: BacktestRequest):
         logger.exception("Could not persist backtest config.")
         raise HTTPException(
             status_code=500,
-            detail=f"Could not save backtest config: {exc}",
+            detail="Could not save backtest configuration",
         )
 
     # Phase 4A: pass the integer ID (not the object) and let
@@ -778,10 +810,9 @@ async def execute_trade(request: TradeRequest):
             status_code=400, detail="direction must be BUY or SELL",
         )
 
-    try:
-        strategy = ManualOrigin.MANUAL if request.strategy == "manual" else StrategyType(request.strategy)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Unknown strategy attribution")
+    if request.strategy != "manual":
+        raise HTTPException(400, "A manual request cannot assert an automated strategy identity")
+    strategy = ManualOrigin.MANUAL
 
     signal = TradeSignal(
         timestamp=datetime.now(timezone.utc),
@@ -1078,8 +1109,8 @@ async def websocket_endpoint(websocket: WebSocket):
 
 async def get_live_update() -> Dict:
     tick = market_data.get_current_tick()
-    positions = mt5_connector.get_positions()
     account = _current_account()
+    positions = mt5_connector.get_positions() if account else None
     controller = trading_controller.status()
 
     active_plans = []
@@ -1139,18 +1170,18 @@ async def get_live_update() -> Dict:
     }
 
 
-try:
-    app.mount(
-        "/",
-        StaticFiles(directory="dashboard/frontend/dist", html=True),
-        name="frontend",
-    )
-except RuntimeError:
-    pass
+_dist = Path(__file__).resolve().parents[2] / "dashboard/frontend/dist"
+if _dist.is_dir():
+    async def dashboard_shell():
+        return FileResponse(_dist / "index.html", headers={"Cache-Control": "no-store"})
+
+    for page in ("positions", "history", "performance", "backtesting", "journal", "settings"):
+        app.add_api_route("/" + page, dashboard_shell, methods=["GET"], include_in_schema=False)
+    app.mount("/", StaticFiles(directory=_dist, html=True), name="frontend")
 
 
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(
-        app, host=config.dashboard.host, port=config.dashboard.port
+        app, host="127.0.0.1", proxy_headers=False, port=config.dashboard.port
     )

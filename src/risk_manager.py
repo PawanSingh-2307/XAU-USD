@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, List, Tuple
 
@@ -184,7 +184,7 @@ class RiskManager:
     # N-H01: risk reservations
     # ------------------------------------------------------------------
 
-    def _broker_exposure(self):
+    def _broker_exposure(self, groups=None):
         # Read pending FIRST: an intervening fill appears in at least one
         # sample. MT5's position identifier is the opening order ticket.
         orders = mt5_connector.get_all_orders()
@@ -194,7 +194,21 @@ class RiskManager:
         pending_risk = self._calculate_account_pending_orders_risk(orders)
         if any(v is None or not math.isfinite(v) or v < 0 for v in (open_risk, pending_risk)):
             raise ValueError("Broker risk unavailable or invalid.")
-        return slots, open_risk, pending_risk, {int(o["ticket"]) for o in orders}
+        snapshot = slots, open_risk, pending_risk, {int(o["ticket"]) for o in orders}
+        if not groups:
+            return snapshot
+        balances = []
+        for key, target, cap in groups:
+            def matches(row):
+                if key == "symbol":
+                    return row["symbol"] == target
+                return row["type"].split("_", 1)[0] == target
+            p = self._calculate_account_open_positions_risk([r for r in positions if matches(r)])
+            o = self._calculate_account_pending_orders_risk([r for r in orders if matches(r)])
+            if p is None or o is None:
+                raise ValueError("Cannot determine grouped exposure")
+            balances.append((p+o,cap))
+        return (*snapshot, balances)
 
     @staticmethod
     def _slot_ids(orders, positions):
@@ -213,6 +227,7 @@ class RiskManager:
         risk_amount: float,
         equity: float,
         pending_entry: bool = True,
+        symbol=None, direction=None, strategy=None,
     ) -> Tuple[bool, Optional[str]]:
         """Reserve candidate-order risk atomically.
 
@@ -243,14 +258,26 @@ class RiskManager:
 
         cap = equity * max_pct / 100.0
 
+        policy = config.portfolio_policy
+        groups = []
+        for key, target, group_percent in (("symbol", symbol, policy.get("symbol_risk_percent")),
+                                 ("direction", direction, policy.get("direction_risk_percent"))):
+            if group_percent is not None:
+                if not target or (key == "direction" and target not in {"BUY", "SELL"}):
+                    return False, "Missing reservation identity"
+                groups.append((key, target, equity * group_percent / 100))
+        per_strategy = policy.get("strategy_per_trade_percent", {})
+        if per_strategy and (not strategy or risk_amount > equity * per_strategy.get(strategy, 100) / 100):
+            return False, "Strategy risk cap exceeded or identity missing"
+
         return db_manager.reserve_risk_atomic(
             fingerprint=fingerprint,
             environment=environment,
             risk_amount=risk_amount,
             equity=equity,
             cap=cap,
-            broker_exposure=self._broker_exposure,
-            daily_quota=(self._get_broker_day_start_utc, int(self.trading_config.max_daily_trades)),
+            broker_exposure=(lambda: self._broker_exposure(groups)) if groups else self._broker_exposure,
+            daily_quota=(self._get_risk_day_start_utc, int(self.trading_config.max_daily_trades)),
             pending_limit=int(self.trading_config.max_pending_orders) if pending_entry else None,
             slot_limit=min(int(self.trading_config.max_positions), int(self.risk_config.max_open_positions)),
         )
@@ -588,10 +615,13 @@ class RiskManager:
                 adjusted_lots * contract_size * entry_price
             ) / leverage
 
+        free_floor = equity * (config.portfolio_policy.get("min_free_margin_percent") or 0) / 100
+        if free_margin - required_margin < free_floor:
+            return self._failed_result("Free-margin floor after proposed order")
         if not (math.isfinite(required_margin) and math.isfinite(free_margin) and 0 < required_margin <= free_margin):
             return self._failed_result(
                 f"Insufficient free margin. Required: "
-                f"${required_margin:.2f}, Free: ${free_margin:.2f}",
+                f"{required_margin:.2f}, free: {free_margin:.2f} (account currency)",
                 equity=equity,
                 risk_percent=risk_pct,
                 tick_value=tick_value,
@@ -750,47 +780,12 @@ class RiskManager:
     def _adjust_lot_size(self, raw_lots: float, symbol_info) -> tuple:
         """Round volume down to the broker's permitted volume step."""
 
-        try:
-            raw = Decimal(str(raw_lots))
-            minimum = Decimal(str(symbol_info.volume_min))
-            maximum = Decimal(str(symbol_info.volume_max))
-            step = Decimal(str(symbol_info.volume_step))
-        except Exception:
-            logger.exception("Invalid broker volume metadata.")
-            return 0.0, False
-
-        if (not all(v.is_finite() for v in (raw, minimum, maximum, step))
-                or raw <= 0 or minimum <= 0 or maximum < minimum or step <= 0):
-            return 0.0, False
-
-        min_precision = -minimum.as_tuple().exponent
-        step_floor = Decimal("1").scaleb(-min_precision)
-        if step < step_floor:
-            logger.info(
-                "Clamping broker step %s to volume_min precision %s",
-                step, step_floor
-            )
-            step = step_floor
-
-        if raw < minimum:
+        from src.broker_grid import floor_volume
+        normalized = floor_volume(raw_lots, symbol_info.volume_min, symbol_info.volume_max,
+                                  symbol_info.volume_step)
+        if normalized is None:
             return 0.0, True
-
-        capped = min(raw, maximum)
-
-        number_of_steps = (
-            (capped - minimum) / step
-        ).to_integral_value(rounding=ROUND_DOWN)
-
-        normalized = minimum + number_of_steps * step
-        normalized = min(normalized, maximum)
-        normalized = normalized.quantize(step_floor, rounding=ROUND_DOWN)
-
-        if normalized < minimum:
-            return 0.0, True
-
-        adjusted = normalized != raw
-
-        return float(normalized), adjusted
+        return float(normalized), normalized != Decimal(str(raw_lots))
 
     # ------------------------------------------------------------------
     # Existing open-position risk
@@ -1256,6 +1251,13 @@ class RiskManager:
     # H-02: durable broker-day daily-loss baseline
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _get_risk_day_start_utc(now=None):
+        instant = datetime.now(timezone.utc) if now is None else now
+        if instant.utcoffset() is None:
+            raise ValueError("UTC risk day requires an aware timestamp")
+        return instant.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
     def _get_broker_day_start_utc(self) -> Optional[datetime]:
         """Start of the current configured broker day."""
         rollover_hour = self.risk_config.broker_day_rollover_hour_utc
@@ -1310,8 +1312,11 @@ class RiskManager:
 
         try:
             from src.mt5_connector import mt5 as _mt5
+            from src.mt5_time import query_time, record_time
+            now = datetime.now(timezone.utc)
+            zones = config.data.timestamp_zones
             deals = _mt5.history_deals_get(
-                day_start, datetime.now(timezone.utc)
+                query_time(day_start, "deal", zones), query_time(now, "deal", zones)
             )
         except Exception:
             logger.exception(
@@ -1330,12 +1335,18 @@ class RiskManager:
         day_net_flow = 0.0
         for deal in deals:
             try:
+                # Never adopt a deal from a neighboring day (including an inclusive
+                # end boundary returned by a terminal). Untrusted clocks block entry.
+                stamp = record_time(deal,"time","deal",zones)
+                if not day_start <= stamp < day_start + timedelta(days=1) or stamp > now:
+                    return None
                 day_net_flow += (
                     float(deal.profit or 0)
                     + float(deal.swap or 0)
                     + float(deal.commission or 0)
+                    + float(getattr(deal, "fee", 0))
                 )
-            except (TypeError, ValueError, AttributeError):
+            except (TypeError, ValueError, AttributeError, OverflowError, KeyError, OSError):
                 logger.exception(
                     "History deal has non-numeric fields; cannot "
                     "reconstruct daily baseline. ticket=%s",
@@ -1345,7 +1356,7 @@ class RiskManager:
 
         opening_balance = current_balance - day_net_flow
 
-        if opening_balance <= 0:
+        if not math.isfinite(opening_balance) or opening_balance <= 0:
             logger.error(
                 "Reconstructed opening balance is invalid: %.2f",
                 opening_balance,
@@ -1358,105 +1369,49 @@ class RiskManager:
         self,
         day_start: datetime,
     ) -> Optional[float]:
-        """H-02: return the day's opening balance, durably establishing
-        it once per broker day.
+        """Immutable UTC baseline per day and environment in an identity-bound ledger.
 
-        Order of resolution:
-          1. If ``AppSettings`` carries a baseline whose stored date
-             matches ``day_start.date()``, return it. Restart does NOT
-             recompute — that is the entire point of persistence.
-          2. Otherwise reconstruct from broker deal history (covers
-             manual trades, other EAs, bot-offline losses, bot-start-
-             after-losses).
-          3. Persist the reconstructed value for today's date.
-
-        Returns None on any failure (fail closed).
+        Legacy broker-day pairs lack a validated clock profile. Preserve their
+        values for audit; never retag or migrate them into UTC records.
         """
-        env = self.ENVIRONMENT
-        # Preserve existing midnight baselines; distinguish non-midnight boundaries.
-        date_key = day_start.isoformat() if day_start.hour else day_start.date().isoformat()
-        date_setting_key = f"daily_baseline_date_{env}"
-        balance_setting_key = f"daily_baseline_balance_{env}"
+        import json
+        from sqlalchemy import text
 
-        # Step 1: try persisted baseline for today.
-        try:
-            with db_manager.get_session() as session:
-                date_row = (
-                    session.query(AppSettings)
-                    .filter_by(key=date_setting_key)
-                    .first()
-                )
-                balance_row = (
-                    session.query(AppSettings)
-                    .filter_by(key=balance_setting_key)
-                    .first()
-                )
-        except Exception:
-            logger.exception(
-                "Could not read persisted daily baseline; will "
-                "attempt reconstruction from broker history."
-            )
-            date_row = None
-            balance_row = None
+        if day_start.utcoffset() is None or day_start != self._get_risk_day_start_utc(day_start):
+            return None
+        key = f"utc_open_v1_{self.ENVIRONMENT}_{day_start.astimezone(timezone.utc).date().isoformat()}"
+        basis = config.data.timestamp_zones.get("deal", "UTC")
 
-        if (
-            date_row is not None
-            and balance_row is not None
-            and str(date_row.value) == date_key
-        ):
-            try:
-                persisted = float(balance_row.value)
-            except (TypeError, ValueError):
-                persisted = None
-            if persisted is not None and persisted > 0:
-                return persisted
-            logger.warning(
-                "Persisted daily baseline is malformed; reconstructing "
-                "from broker history."
-            )
-
-        # Step 2: reconstruct from broker history.
-        opening_balance = self._reconstruct_opening_balance_from_history(
-            day_start
-        )
-        if opening_balance is None:
+        def read(row):
+            value = json.loads(row.value)
+            amount = value["balance"]
+            if value["deal_clock"] == basis and type(amount) in (int,float) and math.isfinite(amount) and amount > 0:
+                return amount
             return None
 
-        # Step 3: persist for durable reuse across restarts.
         try:
+            existing = db_manager.query_one(AppSettings, key=key)
+            if existing is not None:
+                return read(existing)
+            amount = self._reconstruct_opening_balance_from_history(day_start)
+            if amount is None or not math.isfinite(amount) or amount <= 0:
+                return None
+            # Double check inside the writer lock; a concurrent worker may
+            # already have established a different first observation.
             with db_manager.get_session() as session:
-                for key, val in (
-                    (date_setting_key, date_key),
-                    (balance_setting_key, str(opening_balance)),
-                ):
-                    row = (
-                        session.query(AppSettings)
-                        .filter_by(key=key)
-                        .first()
-                    )
-                    if row is None:
-                        session.add(AppSettings(key=key, value=val))
-                    else:
-                        row.value = val
-            logger.info(
-                "Daily baseline established and persisted | "
-                "date=%s balance=%.2f",
-                date_key,
-                opening_balance,
-            )
+                session.execute(text("BEGIN IMMEDIATE"))
+                existing = session.query(AppSettings).filter_by(key=key).first()
+                if existing is not None:
+                    return read(existing)
+                session.add(AppSettings(key=key, value=json.dumps({"balance":amount, "deal_clock":basis},allow_nan=False)))
+            return amount
         except Exception:
-            logger.exception(
-                "Could not persist daily baseline. It will be "
-                "reconstructed from broker history on the next call; "
-                "reconstruction is deterministic, so this is not a "
-                "safety regression."
-            )
-
-        return opening_balance
+            logger.exception("UTC daily baseline unavailable or corrupt; entries denied.")
+            return None
 
     def _check_daily_loss(self, equity: float) -> bool:
         """H-02: account-wide daily-loss check using a durable,
-        broker-day-correct opening-balance baseline.
+        UTC opening-balance baseline.
 
         Definition:
             daily_opening_balance  = reconstructed from broker history
@@ -1466,10 +1421,10 @@ class RiskManager:
         Fails closed on: invalid equity, unreadable day boundary,
         unreadable baseline, non-positive baseline, invalid limit.
         """
-        if equity <= 0:
+        if not math.isfinite(equity) or equity <= 0:
             return False
 
-        day_start = self._get_broker_day_start_utc()
+        day_start = self._get_risk_day_start_utc()
         if day_start is None:
             return False
 
@@ -1481,7 +1436,8 @@ class RiskManager:
         total_loss_pct = equity_loss / opening_balance * 100.0
 
         try:
-            limit = float(self.risk_config.daily_loss_limit_percent)
+            limit = min(float(self.risk_config.daily_loss_limit_percent),
+                        float(self.trading_config.max_daily_loss_percent))
         except (TypeError, ValueError, AttributeError):
             logger.error(
                 "daily_loss_limit_percent config is invalid; failing "
@@ -1496,7 +1452,9 @@ class RiskManager:
             )
             return False
 
-        return total_loss_pct < limit
+        profit_cap = config.portfolio_policy.get("daily_profit_percent")
+        profit_pct = 100 * (equity - opening_balance) / opening_balance
+        return total_loss_pct < limit and (profit_cap is None or profit_pct < profit_cap)
 
     def _get_peak_equity(self) -> Optional[float]:
         """Durable high-water-mark equity (N-H02 corrected).
@@ -1581,19 +1539,13 @@ class RiskManager:
             if math.isfinite(current) and current > persisted:
                 try:
                     with db_manager.get_session() as session:
-                        row = (
-                            session.query(AppSettings)
-                            .filter_by(key=key)
-                            .first()
-                        )
-                        if row is not None:
-                            row.value = str(current)
+                        updated = session.query(AppSettings).filter_by(key=key, value=setting.value).update(
+                            {"value": str(current)}, synchronize_session=False)
+                        if updated != 1:
+                            return None  # Changed or disappeared: retry from a fresh read.
                 except Exception:
-                    logger.exception(
-                        "N-H02: could not persist peak update; "
-                        "returning stored peak %.2f.", persisted,
-                    )
-                    return persisted
+                    logger.exception("Could not persist higher observed equity; entry denied.")
+                    return None
                 return current
             return persisted
 
